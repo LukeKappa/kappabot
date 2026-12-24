@@ -1409,6 +1409,66 @@ async fn expand_yt_playlist(url: &str, cookies: Option<&Path>) -> Option<Vec<(St
     if results.is_empty() { None } else { Some(results) }
 }
 
+/// Continuous background-prefetching reader (~3 MB / ~8s of 48kHz stereo f32le PCM).
+/// Starts playing on the very first chunk (zero startup delay) while downloading ahead
+/// to absorb YouTube CDN stalls and HTTP reconnects without audio choppiness.
+struct BufferedAudioReader {
+    rx: std::sync::Mutex<std::sync::mpsc::Receiver<Vec<u8>>>,
+    current: Vec<u8>,
+    pos: usize,
+}
+
+impl BufferedAudioReader {
+    fn new<R: std::io::Read + Send + 'static>(mut inner: R) -> Self {
+        // 192 * 16 KiB = 3 MiB (~8.0s of 48kHz stereo f32le PCM at 384 KB/s)
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(192);
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; 16 * 1024];
+            loop {
+                match inner.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            rx: std::sync::Mutex::new(rx),
+            current: Vec::new(),
+            pos: 0,
+        }
+    }
+}
+
+impl std::io::Read for BufferedAudioReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.current.len() {
+            let recv = self
+                .rx
+                .lock()
+                .map_err(|_| std::io::Error::other("audio buffer lock poisoned"))?
+                .recv();
+            match recv {
+                Ok(chunk) => {
+                    self.current = chunk;
+                    self.pos = 0;
+                }
+                Err(_) => return Ok(0),
+            }
+        }
+        let avail = &self.current[self.pos..];
+        let n = avail.len().min(out.len());
+        out[..n].copy_from_slice(&avail[..n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
 /// Fast direct ffmpeg source (0.11s startup, zero second yt-dlp pass!) when we already
 /// have the extracted direct media URL + HTTP headers, with automatic fallback to piped yt-dlp.
 struct PipedYtDlp {
@@ -1432,8 +1492,6 @@ impl Compose for PipedYtDlp {
                 "32768".into(),
                 "-analyzeduration".into(),
                 "0".into(),
-                "-fflags".into(),
-                "nobuffer".into(),
             ];
             if !self.http_headers.is_empty() {
                 ff_args.push("-headers".into());
@@ -1444,6 +1502,10 @@ impl Compose for PipedYtDlp {
                 "1".into(),
                 "-reconnect_streamed".into(),
                 "1".into(),
+                "-reconnect_on_network_error".into(),
+                "1".into(),
+                "-reconnect_on_http_error".into(),
+                "4xx,5xx".into(),
                 "-reconnect_delay_max".into(),
                 "5".into(),
                 "-i".into(),
@@ -1510,7 +1572,8 @@ impl Compose for PipedYtDlp {
             ChildContainer::from(vec![ytdlp, ffmpeg])
         };
 
-        let raw = RawAdapter::new(ReadOnlySource::new(children), 48_000, 2);
+        let buffered = BufferedAudioReader::new(children);
+        let raw = RawAdapter::new(ReadOnlySource::new(buffered), 48_000, 2);
         Ok(AudioStream {
             input: Box::new(raw),
         })
@@ -2459,6 +2522,16 @@ mod tests {
 
         let err = r#"{"ok":false,"error":"Sign in to confirm you're not a bot"}"#;
         assert!(parse_worker_json(err, "q").unwrap_err().contains("cookies.txt"));
+    }
+
+    #[test]
+    fn buffered_audio_reader_streams_exact_bytes() {
+        use std::io::Read;
+        let payload: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
+        let mut reader = BufferedAudioReader::new(std::io::Cursor::new(payload.clone()));
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        assert_eq!(out, payload);
     }
 
     #[test]
