@@ -1,0 +1,13 @@
+services:
+  kappabot:
+    image: ghcr.io/lukekappa/kappabot:latest
+    container_name: kappabot
+    restart: unless-stopped
+    environment:
+      - TOKEN=${TOKEN}
+      - PREFIX=!
+      - OWNER=216900207206596609
+      - DATA_DIR=/data
+      - RUST_LOG=kappabot=info
+    volumes:
+      - ./data:/data
