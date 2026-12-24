@@ -17,6 +17,7 @@ pub type Context_<'a> = poise::Context<'a, Data, Error>;
 pub struct Data {
     pub db: Arc<Db>,
     pub http: reqwest::Client,
+    pub data_dir: PathBuf,
     pub prefix: String,
     pub started_at: Instant,
     pub module_names: Vec<&'static str>,
@@ -108,6 +109,7 @@ async fn main() -> Result<()> {
                 Ok(Data {
                     db,
                     http: reqwest::Client::new(),
+                    data_dir,
                     prefix: prefix_clone,
                     started_at: Instant::now(),
                     module_names,
