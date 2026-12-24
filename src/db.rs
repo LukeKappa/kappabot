@@ -192,3 +192,49 @@ impl Db {
         Ok(n)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db(name: &str) -> Db {
+        let path = std::env::temp_dir().join(format!("kappabot_test_{name}_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        Db::open(&path).expect("open temp db")
+    }
+
+    #[test]
+    fn module_toggles_per_guild() {
+        let db = temp_db("modules");
+        assert!(db.is_module_enabled(1, "music"));
+        db.set_module_enabled(1, "music", false).unwrap();
+        assert!(!db.is_module_enabled(1, "music"));
+        assert!(db.is_module_enabled(2, "music")); // other guild unaffected
+        db.set_module_enabled(1, "music", true).unwrap();
+        assert!(db.is_module_enabled(1, "music"));
+    }
+
+    #[test]
+    fn custom_commands_crud_case_insensitive() {
+        let db = temp_db("cc");
+        db.set_custom_command(10, "Hello", "World!", 99).unwrap();
+        assert_eq!(db.get_custom_command(10, "hello").as_deref(), Some("World!"));
+        assert_eq!(db.get_custom_command(10, "HELLO").as_deref(), Some("World!"));
+        assert_eq!(db.list_custom_commands(10).len(), 1);
+        assert!(db.remove_custom_command(10, "hello").unwrap());
+        assert_eq!(db.get_custom_command(10, "hello"), None);
+    }
+
+    #[test]
+    fn warnings_add_list_clear() {
+        let db = temp_db("warn");
+        let id1 = db.add_warning(10, 20, 30, "spam").unwrap();
+        let id2 = db.add_warning(10, 20, 30, "caps").unwrap();
+        assert!(id2 > id1);
+        let list = db.list_warnings(10, 20);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].reason, "caps"); // newest first
+        assert_eq!(db.clear_warnings(10, 20).unwrap(), 2);
+        assert!(db.list_warnings(10, 20).is_empty());
+    }
+}

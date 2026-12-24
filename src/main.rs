@@ -95,6 +95,16 @@ async fn main() -> Result<()> {
                     "KappaBot connected"
                 );
                 poise::builtins::register_globally(ctx, &framework.options().commands).await?;
+                for g in &ready.guilds {
+                    if let Err(e) =
+                        poise::builtins::register_in_guild(ctx, &framework.options().commands, g.id)
+                            .await
+                    {
+                        error!(guild = g.id.get(), error = %e, "Failed to register guild slash commands");
+                    } else {
+                        info!(guild = g.id.get(), "Registered slash commands in guild (instant)");
+                    }
+                }
                 Ok(Data {
                     db,
                     http: reqwest::Client::new(),

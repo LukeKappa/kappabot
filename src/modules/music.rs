@@ -459,3 +459,41 @@ async fn stop(ctx: Context_<'_>) -> Result<(), Error> {
     ctx.say("⏹️ Stopped and disconnected.").await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spotify_id_extraction() {
+        assert_eq!(
+            extract_spotify_id("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT", "track").as_deref(),
+            Some("4cOdK2wGLETKBW3PvgPWqT")
+        );
+        assert_eq!(
+            extract_spotify_id("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M/extra", "playlist").as_deref(),
+            Some("37i9dQZF1DXcBWIGoYBM5M")
+        );
+        assert_eq!(extract_spotify_id("https://youtube.com/watch?v=abc", "track"), None);
+    }
+
+    #[test]
+    fn spotify_next_data_single_and_playlist() {
+        let single_html = r#"<script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"state":{"data":{"entity":{"name":"Never Gonna Give You Up","artists":[{"name":"Rick Astley"}]}}}}}}</script>"#;
+        let single = parse_spotify_next_data(single_html).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].0, "Rick Astley - Never Gonna Give You Up");
+
+        let pl_html = r#"<script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"state":{"data":{"entity":{"trackList":[{"title":"Song A","subtitle":"Artist 1"},{"title":"Song B","subtitle":"Artist 2"}]}}}}}}</script>"#;
+        let pl = parse_spotify_next_data(pl_html).unwrap();
+        assert_eq!(pl.len(), 2);
+        assert_eq!(pl[1].0, "Artist 2 - Song B");
+    }
+
+    #[test]
+    fn duration_formatting() {
+        assert_eq!(format_duration(Some(0)), "0:00");
+        assert_eq!(format_duration(Some(65)), "1:05");
+        assert_eq!(format_duration(None), "live");
+    }
+}
