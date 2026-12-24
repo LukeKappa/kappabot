@@ -22,6 +22,7 @@ pub struct Data {
     pub started_at: Instant,
     pub module_names: Vec<&'static str>,
     pub modules: Vec<Box<dyn BotModule>>,
+    pub music: Arc<modules::music::MusicState>,
 }
 
 #[tokio::main]
@@ -114,6 +115,7 @@ async fn main() -> Result<()> {
                     started_at: Instant::now(),
                     module_names,
                     modules: loaded_modules,
+                    music: Arc::new(modules::music::MusicState::default()),
                 })
             })
         })

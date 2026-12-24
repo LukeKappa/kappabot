@@ -1,19 +1,92 @@
 use crate::modules::BotModule;
 use crate::{Context_, Data, Error};
+use dashmap::DashMap;
 use poise::serenity_prelude as serenity;
+use rand::seq::SliceRandom;
 use serde::Deserialize;
 use songbird::driver::Bitrate;
 use songbird::events::{CoreEvent, Event, EventContext, EventHandler, TrackEvent};
 use songbird::input::YoutubeDl;
-use songbird::tracks::Track;
+use songbird::tracks::{PlayMode, Track};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::process::Command;
 use tracing::{error, info, warn};
 
 pub struct Module;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, poise::ChoiceParameter)]
+pub enum LoopMode {
+    #[name = "off"]
+    Off,
+    #[name = "track"]
+    Track,
+    #[name = "queue"]
+    Queue,
+}
+
+impl LoopMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Track,
+            Self::Track => Self::Queue,
+            Self::Queue => Self::Off,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Track => "Track 🔂",
+            Self::Queue => "Queue 🔁",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct GuildMusicState {
+    pub loop_mode: LoopMode,
+    pub volume: f32,
+    pub autoplay: bool,
+    pub last_played: Option<TrackMeta>,
+}
+
+impl Default for GuildMusicState {
+    fn default() -> Self {
+        Self {
+            loop_mode: LoopMode::Off,
+            volume: 1.0,
+            autoplay: false,
+            last_played: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchCandidate {
+    pub title: String,
+    pub url: String,
+    pub duration_secs: Option<u64>,
+    pub source_label: String,
+}
+
+#[derive(Default)]
+pub struct MusicState {
+    pub guilds: DashMap<u64, GuildMusicState>,
+    pub searches: DashMap<String, Vec<SearchCandidate>>,
+}
+
+impl MusicState {
+    pub fn get_guild(&self, guild_id: u64) -> GuildMusicState {
+        self.guilds
+            .get(&guild_id)
+            .map(|r| r.clone())
+            .unwrap_or_default()
+    }
+}
 
 impl BotModule for Module {
     fn name(&self) -> &'static str {
@@ -21,58 +94,49 @@ impl BotModule for Module {
     }
 
     fn commands(&self) -> Vec<poise::Command<Data, Error>> {
-        vec![play(), skip(), pause(), resume(), queue(), nowplaying(), stop()]
+        vec![
+            play(),
+            search(),
+            nowplaying(),
+            pause(),
+            resume(),
+            skip(),
+            skipto(),
+            seek(),
+            replay(),
+            volume(),
+            loop_cmd(),
+            shuffle(),
+            remove(),
+            move_track(),
+            clear(),
+            autoplay(),
+            queue(),
+            stop(),
+        ]
     }
 
-    /// Auto-disconnect cleanly if everyone leaves the voice channel
     fn on_event<'a>(
         &'a self,
         ctx: &'a serenity::Context,
         event: &'a serenity::FullEvent,
-        _data: &'a Data,
+        data: &'a Data,
     ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
         Box::pin(async move {
-            let serenity::FullEvent::VoiceStateUpdate { new, .. } = event else {
-                return Ok(());
-            };
-            let Some(guild_id) = new.guild_id else {
-                return Ok(());
-            };
-            let bot_id = ctx.cache.current_user().id;
-
-            // If the bot itself was kicked/disconnected, clean up its voice state & queue
-            if new.user_id == bot_id && new.channel_id.is_none() {
-                if let Some(manager) = songbird::get(ctx).await {
-                    if let Some(h) = manager.get(guild_id) {
-                        h.lock().await.queue().stop();
-                    }
-                    let _ = manager.remove(guild_id).await;
-                    info!(guild = guild_id.get(), "Bot disconnected from voice; cleaned up stale handler");
+            match event {
+                serenity::FullEvent::VoiceStateUpdate { new, .. } => {
+                    handle_voice_state(ctx, new).await?;
                 }
-                return Ok(());
-            }
-
-            // If bot is alone in its current voice channel, leave cleanly
-            let bot_alone = ctx.cache.guild(guild_id).map(|guild| {
-                let Some(bot_ch) = guild.voice_states.get(&bot_id).and_then(|v| v.channel_id) else {
-                    return false;
-                };
-                let non_bot_count = guild
-                    .voice_states
-                    .values()
-                    .filter(|vs| vs.channel_id == Some(bot_ch) && vs.user_id != bot_id)
-                    .count();
-                non_bot_count == 0
-            }).unwrap_or(false);
-
-            if bot_alone {
-                if let Some(manager) = songbird::get(ctx).await {
-                    if let Some(h) = manager.get(guild_id) {
-                        h.lock().await.queue().stop();
+                serenity::FullEvent::InteractionCreate {
+                    interaction: serenity::Interaction::Component(comp),
+                } => {
+                    if comp.data.custom_id.starts_with("mb:") {
+                        handle_player_button(ctx, comp, data).await?;
+                    } else if comp.data.custom_id.starts_with("ms:") {
+                        handle_search_button(ctx, comp, data).await?;
                     }
-                    let _ = manager.remove(guild_id).await;
-                    info!(guild = guild_id.get(), "Left empty voice channel");
                 }
+                _ => {}
             }
             Ok(())
         })
@@ -80,17 +144,250 @@ impl BotModule for Module {
 }
 
 #[derive(Clone, Debug)]
-struct TrackMeta {
-    title: String,
-    source_url: Option<String>,
-    duration_secs: Option<u64>,
-    requested_by: String,
-    source_label: String,
+pub struct TrackMeta {
+    pub title: String,
+    pub source_url: String,
+    pub duration_secs: Option<u64>,
+    pub requested_by: String,
+    pub source_label: String,
 }
 
 #[derive(Deserialize)]
 struct SpotifyOEmbed {
     title: String,
+}
+
+// --- Event Handlers ---
+
+async fn handle_voice_state(
+    ctx: &serenity::Context,
+    new: &serenity::VoiceState,
+) -> Result<(), Error> {
+    let Some(guild_id) = new.guild_id else {
+        return Ok(());
+    };
+    let bot_id = ctx.cache.current_user().id;
+
+    if new.user_id == bot_id && new.channel_id.is_none() {
+        if let Some(manager) = songbird::get(ctx).await {
+            if let Some(h) = manager.get(guild_id) {
+                h.lock().await.queue().stop();
+            }
+            let _ = manager.remove(guild_id).await;
+            info!(guild = guild_id.get(), "Bot disconnected from voice; cleaned up handler");
+        }
+        return Ok(());
+    }
+
+    let bot_alone = ctx
+        .cache
+        .guild(guild_id)
+        .map(|guild| {
+            let Some(bot_ch) = guild.voice_states.get(&bot_id).and_then(|v| v.channel_id) else {
+                return false;
+            };
+            guild
+                .voice_states
+                .values()
+                .filter(|vs| vs.channel_id == Some(bot_ch) && vs.user_id != bot_id)
+                .count()
+                == 0
+        })
+        .unwrap_or(false);
+
+    if bot_alone {
+        if let Some(manager) = songbird::get(ctx).await {
+            if let Some(h) = manager.get(guild_id) {
+                h.lock().await.queue().stop();
+            }
+            let _ = manager.remove(guild_id).await;
+            info!(guild = guild_id.get(), "Left empty voice channel");
+        }
+    }
+    Ok(())
+}
+
+async fn handle_player_button(
+    ctx: &serenity::Context,
+    comp: &serenity::ComponentInteraction,
+    data: &Data,
+) -> Result<(), Error> {
+    let Some(guild_id) = comp.guild_id else {
+        return Ok(());
+    };
+    let Some(manager) = songbird::get(ctx).await else {
+        return Ok(());
+    };
+    let action = comp.data.custom_id.strip_prefix("mb:").unwrap_or("");
+    let reply_text = match action {
+        "toggle" => {
+            if let Some(h) = manager.get(guild_id) {
+                let handler = h.lock().await;
+                if let Some(cur) = handler.queue().current() {
+                    let paused = cur
+                        .get_info()
+                        .await
+                        .map(|i| i.playing == PlayMode::Pause)
+                        .unwrap_or(false);
+                    if paused {
+                        let _ = handler.queue().resume();
+                        "▶️ Resumed.".to_string()
+                    } else {
+                        let _ = handler.queue().pause();
+                        "⏸️ Paused.".to_string()
+                    }
+                } else {
+                    "Nothing is playing.".to_string()
+                }
+            } else {
+                "Not in a voice channel.".to_string()
+            }
+        }
+        "skip" => {
+            if let Some(h) = manager.get(guild_id) {
+                let _ = h.lock().await.queue().skip();
+                "⏭️ Skipped.".to_string()
+            } else {
+                "Not in a voice channel.".to_string()
+            }
+        }
+        "loop" => {
+            let mut entry = data.music.guilds.entry(guild_id.get()).or_default();
+            entry.loop_mode = entry.loop_mode.next();
+            let mode = entry.loop_mode;
+            drop(entry);
+            if let Some(h) = manager.get(guild_id) {
+                if let Some(cur) = h.lock().await.queue().current() {
+                    if mode == LoopMode::Track {
+                        let _ = cur.enable_loop();
+                    } else {
+                        let _ = cur.disable_loop();
+                    }
+                }
+            }
+            format!("🔁 Loop mode: **{}**", mode.label())
+        }
+        "shuffle" => {
+            if let Some(h) = manager.get(guild_id) {
+                let count = shuffle_upcoming(&h).await;
+                format!("🔀 Shuffled **{count}** upcoming tracks.")
+            } else {
+                "Queue is empty.".to_string()
+            }
+        }
+        "stop" => {
+            if let Some(h) = manager.get(guild_id) {
+                h.lock().await.queue().stop();
+            }
+            let _ = manager.remove(guild_id).await;
+            "⏹️ Stopped and disconnected.".to_string()
+        }
+        _ => return Ok(()),
+    };
+
+    let _ = comp
+        .create_response(
+            &ctx.http,
+            serenity::CreateInteractionResponse::Message(
+                serenity::CreateInteractionResponseMessage::new()
+                    .content(reply_text)
+                    .ephemeral(true),
+            ),
+        )
+        .await;
+    Ok(())
+}
+
+async fn handle_search_button(
+    ctx: &serenity::Context,
+    comp: &serenity::ComponentInteraction,
+    data: &Data,
+) -> Result<(), Error> {
+    let Some(guild_id) = comp.guild_id else {
+        return Ok(());
+    };
+    let rest = comp.data.custom_id.strip_prefix("ms:").unwrap_or("");
+    let mut parts = rest.splitn(2, ':');
+    let Some(key) = parts.next() else { return Ok(()) };
+    let idx: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(99);
+
+    let Some((_, list)) = data.music.searches.remove(key) else {
+        let _ = comp
+            .create_response(
+                &ctx.http,
+                serenity::CreateInteractionResponse::Message(
+                    serenity::CreateInteractionResponseMessage::new()
+                        .content("Search expired—run `/search` again.")
+                        .ephemeral(true),
+                ),
+            )
+            .await;
+        return Ok(());
+    };
+    let Some(chosen) = list.get(idx).cloned() else {
+        return Ok(());
+    };
+
+    let user_ch = ctx
+        .cache
+        .guild(guild_id)
+        .and_then(|g| g.voice_states.get(&comp.user.id).and_then(|v| v.channel_id));
+    let Some(channel_id) = user_ch else {
+        let _ = comp
+            .create_response(
+                &ctx.http,
+                serenity::CreateInteractionResponse::Message(
+                    serenity::CreateInteractionResponseMessage::new()
+                        .content("Join a voice channel first!")
+                        .ephemeral(true),
+                ),
+            )
+            .await;
+        return Ok(());
+    };
+
+    let _ = comp.defer(&ctx.http).await;
+
+    let Some(manager) = songbird::get(ctx).await else {
+        return Ok(());
+    };
+    let handler_lock = ensure_voice_connected(&manager, guild_id, channel_id).await?;
+    let cookies = cookies_file_path(&data.data_dir);
+    let src = best_audio_source(data.http.clone(), chosen.url.clone(), cookies.as_deref());
+    let meta = TrackMeta {
+        title: chosen.title.clone(),
+        source_url: chosen.url,
+        duration_secs: chosen.duration_secs,
+        requested_by: comp.user.name.clone(),
+        source_label: chosen.source_label,
+    };
+    let pos = enqueue_track(
+        &handler_lock,
+        &manager,
+        guild_id,
+        src,
+        meta.clone(),
+        Arc::clone(&ctx.http),
+        comp.channel_id,
+        data,
+    )
+    .await;
+
+    let dur = format_duration(meta.duration_secs);
+    let text = if pos <= 1 {
+        format!("▶️ Now playing ({}): **{}** (`{dur}`)", meta.source_label, meta.title)
+    } else {
+        format!("➕ Queued (#{pos}, {}): **{}** (`{dur}`)", meta.source_label, meta.title)
+    };
+    let _ = comp
+        .edit_response(
+            &ctx.http,
+            serenity::EditInteractionResponse::new()
+                .content(text)
+                .components(vec![]),
+        )
+        .await;
+    Ok(())
 }
 
 struct TrackErrorNotifier {
@@ -103,7 +400,7 @@ struct TrackErrorNotifier {
 impl EventHandler for TrackErrorNotifier {
     async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
         if let EventContext::Track(list) = ctx {
-            for (state, _handle) in *list {
+            for (state, _) in *list {
                 error!(title = %self.title, playing = ?state.playing, "Track playback error");
             }
             let _ = self
@@ -114,6 +411,123 @@ impl EventHandler for TrackErrorNotifier {
                 )
                 .await;
         }
+        None
+    }
+}
+
+struct TrackEndHandler {
+    manager: Arc<songbird::Songbird>,
+    guild_id: serenity::GuildId,
+    channel_id: serenity::ChannelId,
+    discord_http: Arc<serenity::Http>,
+    http: reqwest::Client,
+    data_dir: PathBuf,
+    music: Arc<MusicState>,
+    finished_meta: TrackMeta,
+}
+
+#[serenity::async_trait]
+impl EventHandler for TrackEndHandler {
+    async fn act(&self, _ctx: &EventContext<'_>) -> Option<Event> {
+        let state = self.music.get_guild(self.guild_id.get());
+        let Some(handler_lock) = self.manager.get(self.guild_id) else {
+            return None;
+        };
+
+        // Queue loop: re-add the finished track to the back of the queue
+        if state.loop_mode == LoopMode::Queue {
+            let cookies = cookies_file_path(&self.data_dir);
+            let src = best_audio_source(
+                self.http.clone(),
+                self.finished_meta.source_url.clone(),
+                cookies.as_deref(),
+            );
+            let mut handler = handler_lock.lock().await;
+            let handle = handler
+                .enqueue(Track::new_with_data(
+                    src.into(),
+                    Arc::new(self.finished_meta.clone()),
+                ))
+                .await;
+            let _ = handle.set_volume(state.volume);
+            let _ = handle.add_event(
+                Event::Track(TrackEvent::End),
+                TrackEndHandler {
+                    manager: Arc::clone(&self.manager),
+                    guild_id: self.guild_id,
+                    channel_id: self.channel_id,
+                    discord_http: Arc::clone(&self.discord_http),
+                    http: self.http.clone(),
+                    data_dir: self.data_dir.clone(),
+                    music: Arc::clone(&self.music),
+                    finished_meta: self.finished_meta.clone(),
+                },
+            );
+            return None;
+        }
+
+        let is_empty = handler_lock.lock().await.queue().is_empty();
+        if !is_empty {
+            return None;
+        }
+
+        // Autoplay / Radio mode: queue a related track automatically
+        if state.autoplay {
+            let cookies = cookies_file_path(&self.data_dir);
+            let radio_q = format!("{} similar song", self.finished_meta.title);
+            if let Ok(resolved) = resolve_playable(&radio_q, false, cookies.as_deref()).await {
+                if resolved.title != self.finished_meta.title {
+                    let src = best_audio_source(
+                        self.http.clone(),
+                        resolved.webpage_url.clone(),
+                        cookies.as_deref(),
+                    );
+                    let meta = TrackMeta {
+                        title: resolved.title.clone(),
+                        source_url: resolved.webpage_url,
+                        duration_secs: resolved.duration_secs,
+                        requested_by: "Autoplay 📻".into(),
+                        source_label: resolved.source_label,
+                    };
+                    let mut handler = handler_lock.lock().await;
+                    let handle = handler
+                        .enqueue(Track::new_with_data(src.into(), Arc::new(meta.clone())))
+                        .await;
+                    let _ = handle.set_volume(state.volume);
+                    let _ = handle.add_event(
+                        Event::Track(TrackEvent::End),
+                        TrackEndHandler {
+                            manager: Arc::clone(&self.manager),
+                            guild_id: self.guild_id,
+                            channel_id: self.channel_id,
+                            discord_http: Arc::clone(&self.discord_http),
+                            http: self.http.clone(),
+                            data_dir: self.data_dir.clone(),
+                            music: Arc::clone(&self.music),
+                            finished_meta: meta.clone(),
+                        },
+                    );
+                    let _ = self
+                        .channel_id
+                        .say(&self.discord_http, format!("📻 Autoplay: **{}**", meta.title))
+                        .await;
+                    return None;
+                }
+            }
+        }
+
+        // Idle timeout: leave after 5 minutes of silence if still empty
+        let mgr = Arc::clone(&self.manager);
+        let gid = self.guild_id;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            if let Some(h) = mgr.get(gid) {
+                if h.lock().await.queue().is_empty() {
+                    let _ = mgr.remove(gid).await;
+                    info!(guild = gid.get(), "Disconnected after 5m idle");
+                }
+            }
+        });
         None
     }
 }
@@ -135,14 +549,48 @@ impl EventHandler for DisconnectCleaner {
     }
 }
 
+// --- Pure Helpers ---
+
 fn format_duration(secs: Option<u64>) -> String {
     match secs {
+        Some(s) if s >= 3600 => format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60),
         Some(s) => format!("{}:{:02}", s / 60, s % 60),
         None => "live".into(),
     }
 }
 
-/// Pure helper so we can unit-test rejoin/move/kicked logic cleanly.
+/// Parse `"90"`, `"1:30"`, or `"1:02:05"` into seconds.
+fn parse_seek_time(input: &str) -> Option<u64> {
+    let s = input.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = s.split(':').collect();
+    match parts.len() {
+        1 => parts[0].parse::<u64>().ok(),
+        2 => {
+            let m = parts[0].parse::<u64>().ok()?;
+            let sec = parts[1].parse::<u64>().ok()?;
+            if sec < 60 { Some(m * 60 + sec) } else { None }
+        }
+        3 => {
+            let h = parts[0].parse::<u64>().ok()?;
+            let m = parts[1].parse::<u64>().ok()?;
+            let sec = parts[2].parse::<u64>().ok()?;
+            if m < 60 && sec < 60 {
+                Some(h * 3600 + m * 60 + sec)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn clamp_volume_pct(pct: u16) -> f32 {
+    (pct.min(200) as f32) / 100.0
+}
+
 fn needs_voice_join(current_channel: Option<u64>, target_channel: u64) -> bool {
     current_channel != Some(target_channel)
 }
@@ -166,18 +614,49 @@ fn build_yt_dlp_args(cookies: Option<&Path>) -> Vec<String> {
     args
 }
 
+fn player_buttons() -> serenity::CreateActionRow {
+    serenity::CreateActionRow::Buttons(vec![
+        serenity::CreateButton::new("mb:toggle")
+            .label("⏯️")
+            .style(serenity::ButtonStyle::Secondary),
+        serenity::CreateButton::new("mb:skip")
+            .label("⏭️")
+            .style(serenity::ButtonStyle::Secondary),
+        serenity::CreateButton::new("mb:loop")
+            .label("🔁")
+            .style(serenity::ButtonStyle::Secondary),
+        serenity::CreateButton::new("mb:shuffle")
+            .label("🔀")
+            .style(serenity::ButtonStyle::Secondary),
+        serenity::CreateButton::new("mb:stop")
+            .label("⏹️")
+            .style(serenity::ButtonStyle::Danger),
+    ])
+}
+
+async fn shuffle_upcoming(handler_lock: &Arc<tokio::sync::Mutex<songbird::Call>>) -> usize {
+    let handler = handler_lock.lock().await;
+    let mut shuffled_count = 0usize;
+    handler.queue().modify_queue(|q| {
+        if q.len() > 2 {
+            let mut rest: Vec<_> = q.drain(1..).collect();
+            shuffled_count = rest.len();
+            rest.shuffle(&mut rand::thread_rng());
+            for item in rest {
+                q.push_back(item);
+            }
+        }
+    });
+    shuffled_count
+}
+
 async fn get_user_voice_channel(ctx: Context_<'_>) -> Option<serenity::ChannelId> {
     let guild_id = ctx.guild_id()?;
     let user_id = ctx.author().id;
     let guild = ctx.serenity_context().cache.guild(guild_id)?;
-    guild
-        .voice_states
-        .get(&user_id)
-        .and_then(|vs| vs.channel_id)
+    guild.voice_states.get(&user_id).and_then(|vs| vs.channel_id)
 }
 
-/// Always ensures the bot is actively connected to `channel_id` (rejoining if kicked,
-/// disconnected, or if the user moved to a different voice channel).
 async fn ensure_voice_connected(
     manager: &Arc<songbird::Songbird>,
     guild_id: serenity::GuildId,
@@ -190,7 +669,6 @@ async fn ensure_voice_connected(
     };
 
     if needs_voice_join(current, channel_id.get()) {
-        // Clean up any stale disconnected handler before joining
         if manager.get(guild_id).is_some() && current.is_none() {
             let _ = manager.remove(guild_id).await;
         }
@@ -219,8 +697,6 @@ struct ResolvedStream {
     source_label: String,
 }
 
-/// Probe a URL or search query via yt-dlp once so we fail fast with a clear error
-/// (and automatically fall back to SoundCloud if YouTube blocks search without cookies).
 async fn resolve_playable(
     query: &str,
     is_url: bool,
@@ -240,7 +716,7 @@ async fn resolve_playable(
                 let sc_target = format!("scsearch1:{query}");
                 match probe_yt_dlp(&sc_target, cookies).await {
                     Ok(mut res) => {
-                        res.source_label = "SoundCloud (YT fallback)".into();
+                        res.source_label = "SoundCloud".into();
                         return Ok(res);
                     }
                     Err(sc_err) => {
@@ -257,11 +733,7 @@ async fn resolve_playable(
 
 async fn probe_yt_dlp(target: &str, cookies: Option<&Path>) -> Result<ResolvedStream, String> {
     let mut args = build_yt_dlp_args(cookies);
-    args.extend([
-        "--skip-download".into(),
-        "--dump-json".into(),
-        target.to_string(),
-    ]);
+    args.extend(["--skip-download".into(), "--dump-json".into(), target.to_string()]);
 
     let out = Command::new("yt-dlp")
         .args(&args)
@@ -277,7 +749,7 @@ async fn probe_yt_dlp(target: &str, cookies: Option<&Path>) -> Result<ResolvedSt
             .unwrap_or_else(|| stderr.trim())
             .to_string();
         if first_err.contains("Sign in to confirm") {
-            return Err("YouTube requires cookies on this IP (add /data/cookies.txt)".into());
+            return Err("YouTube requires signed-in /data/cookies.txt".into());
         }
         return Err(if first_err.is_empty() {
             "yt-dlp returned no playable stream".into()
@@ -294,35 +766,81 @@ async fn probe_yt_dlp(target: &str, cookies: Option<&Path>) -> Result<ResolvedSt
     let json: serde_json::Value =
         serde_json::from_str(first_line).map_err(|e| format!("invalid yt-dlp json: {e}"))?;
 
-    let title = json
-        .get("title")
-        .and_then(|v| v.as_str())
-        .unwrap_or(target)
-        .to_string();
-    let webpage_url = json
-        .get("webpage_url")
-        .or_else(|| json.get("original_url"))
-        .and_then(|v| v.as_str())
-        .unwrap_or(target)
-        .to_string();
-    let duration_secs = json.get("duration").and_then(|v| v.as_f64()).map(|d| d as u64);
-    let extractor = json
-        .get("extractor_key")
-        .and_then(|v| v.as_str())
-        .unwrap_or("yt-dlp")
-        .to_string();
-
     Ok(ResolvedStream {
-        title,
-        webpage_url,
-        duration_secs,
-        source_label: extractor,
+        title: json.get("title").and_then(|v| v.as_str()).unwrap_or(target).to_string(),
+        webpage_url: json
+            .get("webpage_url")
+            .or_else(|| json.get("original_url"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(target)
+            .to_string(),
+        duration_secs: json.get("duration").and_then(|v| v.as_f64()).map(|d| d as u64),
+        source_label: json
+            .get("extractor_key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("yt-dlp")
+            .to_string(),
     })
+}
+
+async fn search_top5(query: &str, cookies: Option<&Path>) -> Vec<SearchCandidate> {
+    for (prefix, label) in [("ytsearch5:", "YouTube"), ("scsearch5:", "SoundCloud")] {
+        let mut args = vec![
+            "--flat-playlist".into(),
+            "--dump-single-json".into(),
+            "--no-warnings".into(),
+        ];
+        if let Some(c) = cookies {
+            args.push("--cookies".into());
+            args.push(c.to_string_lossy().to_string());
+        }
+        args.push(format!("{prefix}{query}"));
+
+        let Ok(out) = Command::new("yt-dlp").args(&args).output().await else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+            continue;
+        };
+        let Some(entries) = json.get("entries").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let mut results = Vec::new();
+        for e in entries.iter().take(5) {
+            let title = e.get("title").and_then(|v| v.as_str()).unwrap_or("Unknown").to_string();
+            let url = e
+                .get("url")
+                .or_else(|| e.get("webpage_url"))
+                .and_then(|v| v.as_str())
+                .map(|u| {
+                    if u.starts_with("http") {
+                        u.to_string()
+                    } else {
+                        format!("https://www.youtube.com/watch?v={u}")
+                    }
+                });
+            let dur = e.get("duration").and_then(|v| v.as_f64()).map(|d| d as u64);
+            if let Some(u) = url {
+                results.push(SearchCandidate {
+                    title,
+                    url: u,
+                    duration_secs: dur,
+                    source_label: label.into(),
+                });
+            }
+        }
+        if !results.is_empty() {
+            return results;
+        }
+    }
+    vec![]
 }
 
 async fn resolve_spotify(http: &reqwest::Client, url: &str) -> Result<Vec<(String, String)>, Error> {
     let clean = url.split('?').next().unwrap_or(url);
-
     if let Some(track_id) = extract_spotify_id(clean, "track") {
         let embed_url = format!("https://open.spotify.com/embed/track/{track_id}");
         if let Ok(html) = http.get(&embed_url).send().await?.text().await {
@@ -339,7 +857,6 @@ async fn resolve_spotify(http: &reqwest::Client, url: &str) -> Result<Vec<(Strin
             }
         }
     }
-
     for kind in ["playlist", "album"] {
         if let Some(id) = extract_spotify_id(clean, kind) {
             let embed_url = format!("https://open.spotify.com/embed/{kind}/{id}");
@@ -351,8 +868,7 @@ async fn resolve_spotify(http: &reqwest::Client, url: &str) -> Result<Vec<(Strin
             }
         }
     }
-
-    Err("Could not resolve Spotify link (make sure the track/playlist is public).".into())
+    Err("Could not resolve Spotify link (make sure it is public).".into())
 }
 
 fn extract_spotify_id(url: &str, kind: &str) -> Option<String> {
@@ -452,28 +968,56 @@ fn best_audio_source(
     YoutubeDl::new(http, url).user_args(build_yt_dlp_args(cookies))
 }
 
-async fn enqueue_with_error_hook(
+#[allow(clippy::too_many_arguments)]
+async fn enqueue_track(
     handler_lock: &Arc<tokio::sync::Mutex<songbird::Call>>,
+    manager: &Arc<songbird::Songbird>,
+    guild_id: serenity::GuildId,
     src: YoutubeDl<'static>,
     meta: TrackMeta,
-    http: Arc<serenity::Http>,
+    discord_http: Arc<serenity::Http>,
     channel_id: serenity::ChannelId,
+    data: &Data,
 ) -> usize {
-    let title = meta.title.clone();
+    let state = data.music.get_guild(guild_id.get());
+    {
+        let mut entry = data.music.guilds.entry(guild_id.get()).or_default();
+        entry.last_played = Some(meta.clone());
+    }
+
     let mut handler = handler_lock.lock().await;
     let handle = handler
-        .enqueue(Track::new_with_data(src.into(), Arc::new(meta)))
+        .enqueue(Track::new_with_data(src.into(), Arc::new(meta.clone())))
         .await;
+    let _ = handle.set_volume(state.volume);
+    if state.loop_mode == LoopMode::Track {
+        let _ = handle.enable_loop();
+    }
     let _ = handle.add_event(
         Event::Track(TrackEvent::Error),
         TrackErrorNotifier {
-            http,
+            http: Arc::clone(&discord_http),
             channel_id,
-            title,
+            title: meta.title.clone(),
+        },
+    );
+    let _ = handle.add_event(
+        Event::Track(TrackEvent::End),
+        TrackEndHandler {
+            manager: Arc::clone(manager),
+            guild_id,
+            channel_id,
+            discord_http,
+            http: data.http.clone(),
+            data_dir: data.data_dir.clone(),
+            music: Arc::clone(&data.music),
+            finished_meta: meta,
         },
     );
     handler.queue().len()
 }
+
+// --- Slash & Prefix Commands ---
 
 /// Play YouTube, Spotify, SoundCloud, or any URL/search query at max audio fidelity
 #[poise::command(slash_command, prefix_command, aliases("p"), guild_only)]
@@ -487,18 +1031,15 @@ async fn play(
     if !ctx.data().db.is_module_enabled(guild_id.get(), "music") {
         return Ok(());
     }
-
     let Some(channel_id) = get_user_voice_channel(ctx).await else {
         ctx.say("Join a voice channel first!").await?;
         return Ok(());
     };
-
     ctx.defer().await?;
 
     let manager = songbird::get(ctx.serenity_context())
         .await
-        .ok_or("Songbird voice manager not initialized")?;
-
+        .ok_or("Songbird not initialized")?;
     let handler_lock = ensure_voice_connected(&manager, guild_id, channel_id).await?;
     let cookies = cookies_file_path(&ctx.data().data_dir);
     let q = query.trim();
@@ -507,7 +1048,6 @@ async fn play(
     let text_ch = ctx.channel_id();
     let discord_http = Arc::clone(&ctx.serenity_context().http);
 
-    // 1. Spotify track / album / playlist
     if is_url && q.contains("open.spotify.com/") {
         let tracks = resolve_spotify(&ctx.data().http, q).await?;
         let mut queued = 0usize;
@@ -527,38 +1067,45 @@ async fn play(
                 );
                 let meta = TrackMeta {
                     title: display,
-                    source_url: Some(resolved.webpage_url),
+                    source_url: resolved.webpage_url,
                     duration_secs: resolved.duration_secs,
                     requested_by: requester.clone(),
                     source_label: resolved.source_label,
                 };
-                enqueue_with_error_hook(
+                enqueue_track(
                     &handler_lock,
+                    &manager,
+                    guild_id,
                     src,
                     meta,
                     Arc::clone(&discord_http),
                     text_ch,
+                    ctx.data(),
                 )
                 .await;
                 queued += 1;
             }
         }
-
         if queued == 0 {
             ctx.say("❌ Couldn't find a playable stream for that Spotify link.").await?;
         } else if queued == 1 {
-            ctx.say(format!("▶️ Queued from Spotify ({first_source}): **{first_title}**"))
-                .await?;
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(format!("▶️ Queued from Spotify ({first_source}): **{first_title}**"))
+                    .components(vec![player_buttons()]),
+            )
+            .await?;
         } else {
-            ctx.say(format!(
-                "📃 Queued **{queued}** tracks from Spotify (starting with **{first_title}**)"
-            ))
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(format!("📃 Queued **{queued}** Spotify tracks (starting with **{first_title}**)"))
+                    .components(vec![player_buttons()]),
+            )
             .await?;
         }
         return Ok(());
     }
 
-    // 2. YouTube playlist
     if is_url && (q.contains("youtube.com/playlist") || q.contains("&list=")) {
         if let Some(entries) = expand_yt_playlist(q, cookies.as_deref()).await {
             let count = entries.len();
@@ -567,29 +1114,33 @@ async fn play(
                 let src = best_audio_source(ctx.data().http.clone(), url.clone(), cookies.as_deref());
                 let meta = TrackMeta {
                     title,
-                    source_url: Some(url),
+                    source_url: url,
                     duration_secs: None,
                     requested_by: requester.clone(),
                     source_label: "YouTube".into(),
                 };
-                enqueue_with_error_hook(
+                enqueue_track(
                     &handler_lock,
+                    &manager,
+                    guild_id,
                     src,
                     meta,
                     Arc::clone(&discord_http),
                     text_ch,
+                    ctx.data(),
                 )
                 .await;
             }
-            ctx.say(format!(
-                "📃 Queued **{count}** tracks from playlist (starting with **{first_title}**)"
-            ))
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(format!("📃 Queued **{count}** playlist tracks (starting with **{first_title}**)"))
+                    .components(vec![player_buttons()]),
+            )
             .await?;
             return Ok(());
         }
     }
 
-    // 3. Single URL or search query (with automatic YT -> SoundCloud fallback on search)
     let resolved = match resolve_playable(q, is_url, cookies.as_deref()).await {
         Ok(r) => r,
         Err(err) => {
@@ -604,27 +1155,84 @@ async fn play(
         cookies.as_deref(),
     );
     let dur = format_duration(resolved.duration_secs);
-    let title = resolved.title.clone();
-    let source_label = resolved.source_label.clone();
     let meta = TrackMeta {
-        title: title.clone(),
-        source_url: Some(resolved.webpage_url),
+        title: resolved.title.clone(),
+        source_url: resolved.webpage_url,
         duration_secs: resolved.duration_secs,
         requested_by: requester,
-        source_label: source_label.clone(),
+        source_label: resolved.source_label.clone(),
     };
-    let pos = enqueue_with_error_hook(&handler_lock, src, meta, discord_http, text_ch).await;
+    let pos = enqueue_track(
+        &handler_lock,
+        &manager,
+        guild_id,
+        src,
+        meta.clone(),
+        discord_http,
+        text_ch,
+        ctx.data(),
+    )
+    .await;
 
     let label = if pos <= 1 {
-        format!("▶️ Now playing ({source_label}): **{title}** (`{dur}`)")
+        format!("▶️ Now playing ({}): **{}** (`{dur}`)", meta.source_label, meta.title)
     } else {
-        format!("➕ Queued (#{pos}, {source_label}): **{title}** (`{dur}`)")
+        format!("➕ Queued (#{pos}, {}): **{}** (`{dur}`)", meta.source_label, meta.title)
     };
-    ctx.say(label).await?;
+    ctx.send(
+        poise::CreateReply::default()
+            .content(label)
+            .components(vec![player_buttons()]),
+    )
+    .await?;
     Ok(())
 }
 
-/// Show the currently playing track
+/// Search top 5 results and pick with buttons
+#[poise::command(slash_command, prefix_command, guild_only)]
+async fn search(
+    ctx: Context_<'_>,
+    #[description = "Song or artist to search for"]
+    #[rest]
+    query: String,
+) -> Result<(), Error> {
+    ctx.defer().await?;
+    let cookies = cookies_file_path(&ctx.data().data_dir);
+    let results = search_top5(query.trim(), cookies.as_deref()).await;
+    if results.is_empty() {
+        ctx.say(format!("No results found for `{query}`.")).await?;
+        return Ok(());
+    }
+
+    let key = format!("{}-{}", ctx.author().id.get(), ctx.id());
+    let lines: Vec<String> = results
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("**{}.** {} (`{}` · {})", i + 1, c.title, format_duration(c.duration_secs), c.source_label))
+        .collect();
+    let buttons: Vec<serenity::CreateButton> = (0..results.len())
+        .map(|i| {
+            serenity::CreateButton::new(format!("ms:{key}:{i}"))
+                .label(format!("{}", i + 1))
+                .style(serenity::ButtonStyle::Primary)
+        })
+        .collect();
+    ctx.data().music.searches.insert(key, results);
+
+    let embed = serenity::CreateEmbed::new()
+        .title(format!("Search: {query}"))
+        .description(lines.join("\n"))
+        .color(0x5865F2);
+    ctx.send(
+        poise::CreateReply::default()
+            .embed(embed)
+            .components(vec![serenity::CreateActionRow::Buttons(buttons)]),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Show the currently playing track with interactive controls
 #[poise::command(slash_command, prefix_command, aliases("np"), guild_only)]
 async fn nowplaying(ctx: Context_<'_>) -> Result<(), Error> {
     let guild_id = ctx.guild_id().unwrap();
@@ -641,15 +1249,280 @@ async fn nowplaying(ctx: Context_<'_>) -> Result<(), Error> {
         return Ok(());
     };
     let meta = handle.data::<TrackMeta>();
-    let dur = format_duration(meta.duration_secs);
-    let url_part = meta
-        .source_url
-        .as_deref()
-        .map(|u| format!("\n{u}"))
-        .unwrap_or_default();
+    let state = ctx.data().music.get_guild(guild_id.get());
+    let pos_secs = handle.get_info().await.ok().map(|i| i.position.as_secs());
+    let progress = format!(
+        "{} / {}",
+        format_duration(pos_secs),
+        format_duration(meta.duration_secs)
+    );
+    let embed = serenity::CreateEmbed::new()
+        .title(&meta.title)
+        .url(&meta.source_url)
+        .field("Progress", progress, true)
+        .field("Volume", format!("{}%", (state.volume * 100.0).round() as u16), true)
+        .field("Loop", state.loop_mode.label(), true)
+        .field("Autoplay", if state.autoplay { "On 📻" } else { "Off" }, true)
+        .field("Source", &meta.source_label, true)
+        .field("Requested by", &meta.requested_by, true)
+        .color(0x5865F2);
+    ctx.send(
+        poise::CreateReply::default()
+            .embed(embed)
+            .components(vec![player_buttons()]),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Seek the current track (e.g. `1:30` or `90`)
+#[poise::command(slash_command, prefix_command, guild_only)]
+async fn seek(
+    ctx: Context_<'_>,
+    #[description = "Timestamp (e.g. 1:30 or 90)"] timestamp: String,
+) -> Result<(), Error> {
+    let Some(secs) = parse_seek_time(&timestamp) else {
+        ctx.say("Invalid timestamp. Use seconds (`90`) or `mm:ss` (`1:30`).").await?;
+        return Ok(());
+    };
+    let guild_id = ctx.guild_id().unwrap();
+    let manager = songbird::get(ctx.serenity_context()).await.ok_or("Songbird not initialized")?;
+    let Some(h) = manager.get(guild_id) else {
+        ctx.say("Nothing is playing.").await?;
+        return Ok(());
+    };
+    let Some(cur) = h.lock().await.queue().current() else {
+        ctx.say("Nothing is playing.").await?;
+        return Ok(());
+    };
+    match cur.seek_async(Duration::from_secs(secs)).await {
+        Ok(_) => ctx.say(format!("⏩ Seeked to `{}`.", format_duration(Some(secs)))).await?,
+        Err(e) => ctx.say(format!("❌ Seek failed (stream may not be seekable): {e}")).await?,
+    };
+    Ok(())
+}
+
+/// Restart the current track from 0:00
+#[poise::command(slash_command, prefix_command, guild_only)]
+async fn replay(ctx: Context_<'_>) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().unwrap();
+    let manager = songbird::get(ctx.serenity_context()).await.ok_or("Songbird not initialized")?;
+    let Some(h) = manager.get(guild_id) else {
+        ctx.say("Nothing is playing.").await?;
+        return Ok(());
+    };
+    let Some(cur) = h.lock().await.queue().current() else {
+        ctx.say("Nothing is playing.").await?;
+        return Ok(());
+    };
+    match cur.seek_async(Duration::ZERO).await {
+        Ok(_) => ctx.say("⏮️ Replaying from `0:00`.").await?,
+        Err(e) => ctx.say(format!("❌ Replay failed: {e}")).await?,
+    };
+    Ok(())
+}
+
+/// Set playback volume (0 to 200%)
+#[poise::command(slash_command, prefix_command, aliases("vol"), guild_only)]
+async fn volume(
+    ctx: Context_<'_>,
+    #[description = "Volume percentage (0-200, default 100)"] percent: u16,
+) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().unwrap();
+    let vol = clamp_volume_pct(percent);
+    {
+        let mut entry = ctx.data().music.guilds.entry(guild_id.get()).or_default();
+        entry.volume = vol;
+    }
+    if let Some(manager) = songbird::get(ctx.serenity_context()).await {
+        if let Some(h) = manager.get(guild_id) {
+            if let Some(cur) = h.lock().await.queue().current() {
+                let _ = cur.set_volume(vol);
+            }
+        }
+    }
+    ctx.say(format!("🔊 Volume set to **{}%**.", percent.min(200))).await?;
+    Ok(())
+}
+
+/// Set loop mode (off, track, or queue)
+#[poise::command(slash_command, prefix_command, rename = "loop", guild_only)]
+async fn loop_cmd(
+    ctx: Context_<'_>,
+    #[description = "Loop mode: off, track, or queue"] mode: LoopMode,
+) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().unwrap();
+    {
+        let mut entry = ctx.data().music.guilds.entry(guild_id.get()).or_default();
+        entry.loop_mode = mode;
+    }
+    if let Some(manager) = songbird::get(ctx.serenity_context()).await {
+        if let Some(h) = manager.get(guild_id) {
+            if let Some(cur) = h.lock().await.queue().current() {
+                if mode == LoopMode::Track {
+                    let _ = cur.enable_loop();
+                } else {
+                    let _ = cur.disable_loop();
+                }
+            }
+        }
+    }
+    ctx.say(format!("🔁 Loop mode set to **{}**.", mode.label())).await?;
+    Ok(())
+}
+
+/// Shuffle upcoming tracks in the queue
+#[poise::command(slash_command, prefix_command, guild_only)]
+async fn shuffle(ctx: Context_<'_>) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().unwrap();
+    let manager = songbird::get(ctx.serenity_context()).await.ok_or("Songbird not initialized")?;
+    let Some(h) = manager.get(guild_id) else {
+        ctx.say("Queue is empty.").await?;
+        return Ok(());
+    };
+    let count = shuffle_upcoming(&h).await;
+    if count == 0 {
+        ctx.say("Need at least 2 upcoming tracks to shuffle.").await?;
+    } else {
+        ctx.say(format!("🔀 Shuffled **{count}** upcoming tracks.")).await?;
+    }
+    Ok(())
+}
+
+/// Remove a track from the upcoming queue (1-based index)
+#[poise::command(slash_command, prefix_command, aliases("rm"), guild_only)]
+async fn remove(
+    ctx: Context_<'_>,
+    #[description = "Track number from /queue (1 = next up)"] index: usize,
+) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().unwrap();
+    let manager = songbird::get(ctx.serenity_context()).await.ok_or("Songbird not initialized")?;
+    let Some(h) = manager.get(guild_id) else {
+        ctx.say("Queue is empty.").await?;
+        return Ok(());
+    };
+    let removed_title = {
+        let handler = h.lock().await;
+        let mut title = None;
+        handler.queue().modify_queue(|q| {
+            if index >= 1 && index < q.len() {
+                if let Some(item) = q.remove(index) {
+                    title = Some(item.handle().data::<TrackMeta>().title.clone());
+                }
+            }
+        });
+        title
+    };
+    match removed_title {
+        Some(t) => ctx.say(format!("🗑️ Removed **#{index}**: **{t}**.")).await?,
+        None => ctx.say(format!("Invalid queue index `{index}`.")).await?,
+    };
+    Ok(())
+}
+
+/// Move a track in the upcoming queue from one position to another
+#[poise::command(slash_command, prefix_command, rename = "move", guild_only)]
+async fn move_track(
+    ctx: Context_<'_>,
+    #[description = "Current position (1 = next up)"] from: usize,
+    #[description = "New position (1 = next up)"] to: usize,
+) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().unwrap();
+    let manager = songbird::get(ctx.serenity_context()).await.ok_or("Songbird not initialized")?;
+    let Some(h) = manager.get(guild_id) else {
+        ctx.say("Queue is empty.").await?;
+        return Ok(());
+    };
+    let ok = {
+        let handler = h.lock().await;
+        let mut moved = false;
+        handler.queue().modify_queue(|q| {
+            if from >= 1 && to >= 1 && from < q.len() && to < q.len() {
+                if let Some(item) = q.remove(from) {
+                    q.insert(to, item);
+                    moved = true;
+                }
+            }
+        });
+        moved
+    };
+    if ok {
+        ctx.say(format!("↕️ Moved track **#{from}** → **#{to}**.")).await?;
+    } else {
+        ctx.say("Invalid positions (check `/queue`).").await?;
+    }
+    Ok(())
+}
+
+/// Clear all upcoming tracks (keeps current track playing)
+#[poise::command(slash_command, prefix_command, guild_only)]
+async fn clear(ctx: Context_<'_>) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().unwrap();
+    let manager = songbird::get(ctx.serenity_context()).await.ok_or("Songbird not initialized")?;
+    let Some(h) = manager.get(guild_id) else {
+        ctx.say("Queue is empty.").await?;
+        return Ok(());
+    };
+    let cleared = {
+        let handler = h.lock().await;
+        let mut n = 0usize;
+        handler.queue().modify_queue(|q| {
+            if q.len() > 1 {
+                n = q.len() - 1;
+                q.truncate(1);
+            }
+        });
+        n
+    };
+    ctx.say(format!("🧹 Cleared **{cleared}** upcoming track(s).")).await?;
+    Ok(())
+}
+
+/// Skip directly to track #N in the queue
+#[poise::command(slash_command, prefix_command, guild_only)]
+async fn skipto(
+    ctx: Context_<'_>,
+    #[description = "Track number from /queue (1 = next up)"] index: usize,
+) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().unwrap();
+    let manager = songbird::get(ctx.serenity_context()).await.ok_or("Songbird not initialized")?;
+    let Some(h) = manager.get(guild_id) else {
+        ctx.say("Queue is empty.").await?;
+        return Ok(());
+    };
+    let ok = {
+        let handler = h.lock().await;
+        let mut valid = false;
+        handler.queue().modify_queue(|q| {
+            if index >= 1 && index < q.len() {
+                q.drain(1..index);
+                valid = true;
+            }
+        });
+        if valid {
+            let _ = handler.queue().skip();
+        }
+        valid
+    };
+    if ok {
+        ctx.say(format!("⏭️ Skipped to **#{index}**.")).await?;
+    } else {
+        ctx.say(format!("Invalid queue index `{index}`.")).await?;
+    }
+    Ok(())
+}
+
+/// Toggle Autoplay / Radio mode (queues similar songs when queue ends)
+#[poise::command(slash_command, prefix_command, aliases("radio"), guild_only)]
+async fn autoplay(ctx: Context_<'_>) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().unwrap();
+    let mut entry = ctx.data().music.guilds.entry(guild_id.get()).or_default();
+    entry.autoplay = !entry.autoplay;
+    let on = entry.autoplay;
+    drop(entry);
     ctx.say(format!(
-        "▶️ **{}** (`{dur}`, {}) — requested by *{}*{url_part}",
-        meta.title, meta.source_label, meta.requested_by
+        "📻 Autoplay is now **{}**.",
+        if on { "ON" } else { "OFF" }
     ))
     .await?;
     Ok(())
@@ -659,14 +1532,12 @@ async fn nowplaying(ctx: Context_<'_>) -> Result<(), Error> {
 #[poise::command(slash_command, prefix_command, aliases("s", "next"), guild_only)]
 async fn skip(ctx: Context_<'_>) -> Result<(), Error> {
     let guild_id = ctx.guild_id().unwrap();
-    let manager = songbird::get(ctx.serenity_context())
-        .await
-        .ok_or("Songbird not initialized")?;
-    let Some(handler_lock) = manager.get(guild_id) else {
+    let manager = songbird::get(ctx.serenity_context()).await.ok_or("Songbird not initialized")?;
+    let Some(h) = manager.get(guild_id) else {
         ctx.say("Not in a voice channel.").await?;
         return Ok(());
     };
-    let _ = handler_lock.lock().await.queue().skip();
+    let _ = h.lock().await.queue().skip();
     ctx.say("⏭️ Skipped.").await?;
     Ok(())
 }
@@ -675,14 +1546,12 @@ async fn skip(ctx: Context_<'_>) -> Result<(), Error> {
 #[poise::command(slash_command, prefix_command, guild_only)]
 async fn pause(ctx: Context_<'_>) -> Result<(), Error> {
     let guild_id = ctx.guild_id().unwrap();
-    let manager = songbird::get(ctx.serenity_context())
-        .await
-        .ok_or("Songbird not initialized")?;
-    let Some(handler_lock) = manager.get(guild_id) else {
+    let manager = songbird::get(ctx.serenity_context()).await.ok_or("Songbird not initialized")?;
+    let Some(h) = manager.get(guild_id) else {
         ctx.say("Not in a voice channel.").await?;
         return Ok(());
     };
-    let _ = handler_lock.lock().await.queue().pause();
+    let _ = h.lock().await.queue().pause();
     ctx.say("⏸️ Paused.").await?;
     Ok(())
 }
@@ -691,14 +1560,12 @@ async fn pause(ctx: Context_<'_>) -> Result<(), Error> {
 #[poise::command(slash_command, prefix_command, guild_only)]
 async fn resume(ctx: Context_<'_>) -> Result<(), Error> {
     let guild_id = ctx.guild_id().unwrap();
-    let manager = songbird::get(ctx.serenity_context())
-        .await
-        .ok_or("Songbird not initialized")?;
-    let Some(handler_lock) = manager.get(guild_id) else {
+    let manager = songbird::get(ctx.serenity_context()).await.ok_or("Songbird not initialized")?;
+    let Some(h) = manager.get(guild_id) else {
         ctx.say("Not in a voice channel.").await?;
         return Ok(());
     };
-    let _ = handler_lock.lock().await.queue().resume();
+    let _ = h.lock().await.queue().resume();
     ctx.say("▶️ Resumed.").await?;
     Ok(())
 }
@@ -707,18 +1574,17 @@ async fn resume(ctx: Context_<'_>) -> Result<(), Error> {
 #[poise::command(slash_command, prefix_command, aliases("q"), guild_only)]
 async fn queue(ctx: Context_<'_>) -> Result<(), Error> {
     let guild_id = ctx.guild_id().unwrap();
-    let manager = songbird::get(ctx.serenity_context())
-        .await
-        .ok_or("Songbird not initialized")?;
-    let Some(handler_lock) = manager.get(guild_id) else {
+    let manager = songbird::get(ctx.serenity_context()).await.ok_or("Songbird not initialized")?;
+    let Some(h) = manager.get(guild_id) else {
         ctx.say("Queue is empty.").await?;
         return Ok(());
     };
-    let tracks = handler_lock.lock().await.queue().current_queue();
+    let tracks = h.lock().await.queue().current_queue();
     if tracks.is_empty() {
         ctx.say("Queue is empty.").await?;
         return Ok(());
     }
+    let state = ctx.data().music.get_guild(guild_id.get());
 
     let mut lines = Vec::new();
     for (idx, handle) in tracks.iter().take(15).enumerate() {
@@ -727,7 +1593,7 @@ async fn queue(ctx: Context_<'_>) -> Result<(), Error> {
         let line = if idx == 0 {
             format!("▶️ **{}** (`{dur}`, {}) — *{}*", meta.title, meta.source_label, meta.requested_by)
         } else {
-            format!("{}. {} (`{dur}`) — *{}*", idx, meta.title, meta.requested_by)
+            format!("**{}.** {} (`{dur}`) — *{}*", idx, meta.title, meta.requested_by)
         };
         lines.push(line);
     }
@@ -738,8 +1604,19 @@ async fn queue(ctx: Context_<'_>) -> Result<(), Error> {
     let embed = serenity::CreateEmbed::new()
         .title("Music Queue")
         .description(lines.join("\n"))
+        .footer(serenity::CreateEmbedFooter::new(format!(
+            "Loop: {} • Volume: {}% • Autoplay: {}",
+            state.loop_mode.label(),
+            (state.volume * 100.0).round() as u16,
+            if state.autoplay { "On" } else { "Off" }
+        )))
         .color(0x5865F2);
-    ctx.send(poise::CreateReply::default().embed(embed)).await?;
+    ctx.send(
+        poise::CreateReply::default()
+            .embed(embed)
+            .components(vec![player_buttons()]),
+    )
+    .await?;
     Ok(())
 }
 
@@ -747,11 +1624,9 @@ async fn queue(ctx: Context_<'_>) -> Result<(), Error> {
 #[poise::command(slash_command, prefix_command, aliases("leave", "dc"), guild_only)]
 async fn stop(ctx: Context_<'_>) -> Result<(), Error> {
     let guild_id = ctx.guild_id().unwrap();
-    let manager = songbird::get(ctx.serenity_context())
-        .await
-        .ok_or("Songbird not initialized")?;
-    if let Some(handler_lock) = manager.get(guild_id) {
-        handler_lock.lock().await.queue().stop();
+    let manager = songbird::get(ctx.serenity_context()).await.ok_or("Songbird not initialized")?;
+    if let Some(h) = manager.get(guild_id) {
+        h.lock().await.queue().stop();
     }
     let _ = manager.remove(guild_id).await;
     ctx.say("⏹️ Stopped and disconnected.").await?;
@@ -763,12 +1638,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn seek_time_parsing() {
+        assert_eq!(parse_seek_time("90"), Some(90));
+        assert_eq!(parse_seek_time("1:30"), Some(90));
+        assert_eq!(parse_seek_time("0:05"), Some(5));
+        assert_eq!(parse_seek_time("1:02:05"), Some(3725));
+        assert_eq!(parse_seek_time("1:99"), None);
+        assert_eq!(parse_seek_time("abc"), None);
+        assert_eq!(parse_seek_time(""), None);
+    }
+
+    #[test]
+    fn loop_mode_cycle() {
+        assert_eq!(LoopMode::Off.next(), LoopMode::Track);
+        assert_eq!(LoopMode::Track.next(), LoopMode::Queue);
+        assert_eq!(LoopMode::Queue.next(), LoopMode::Off);
+    }
+
+    #[test]
+    fn volume_clamping() {
+        assert_eq!(clamp_volume_pct(0), 0.0);
+        assert_eq!(clamp_volume_pct(100), 1.0);
+        assert_eq!(clamp_volume_pct(250), 2.0);
+    }
+
+    #[test]
     fn voice_rejoin_logic_handles_kick_move_and_same_channel() {
-        // Kicked / disconnected -> must rejoin
         assert!(needs_voice_join(None, 12345));
-        // User moved to another voice channel -> must move
         assert!(needs_voice_join(Some(99999), 12345));
-        // Already in the same channel -> no rejoin needed
         assert!(!needs_voice_join(Some(12345), 12345));
     }
 
@@ -824,6 +1721,7 @@ mod tests {
     fn duration_formatting() {
         assert_eq!(format_duration(Some(0)), "0:00");
         assert_eq!(format_duration(Some(65)), "1:05");
+        assert_eq!(format_duration(Some(3665)), "1:01:05");
         assert_eq!(format_duration(None), "live");
     }
 }

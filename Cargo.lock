@@ -1630,8 +1630,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "dashmap 6.2.1",
  "dotenvy",
  "poise",
+ "rand 0.8.8",
  "reqwest",
  "rusqlite",
  "serde",
