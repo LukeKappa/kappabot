@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tracing::{error, info, warn};
 
@@ -77,10 +77,17 @@ pub struct SearchCandidate {
     pub source_label: String,
 }
 
+#[derive(Clone, Debug)]
+struct CachedStream {
+    resolved: ResolvedStream,
+    cached_at: Instant,
+}
+
 #[derive(Default)]
 pub struct MusicState {
     pub guilds: DashMap<u64, GuildMusicState>,
     pub searches: DashMap<String, Vec<SearchCandidate>>,
+    stream_cache: DashMap<String, CachedStream>,
 }
 
 impl MusicState {
@@ -648,6 +655,10 @@ fn build_yt_dlp_args(cookies: Option<&Path>) -> Vec<String> {
         "bestaudio[acodec=opus]/bestaudio/best".into(),
         "--no-playlist".into(),
         "--no-warnings".into(),
+        "--cache-dir".into(),
+        "/tmp/ytcache".into(),
+        "--extractor-args".into(),
+        "youtube:player_client=tv,web".into(),
     ];
     if let Some(c) = cookies {
         args.push("--cookies".into());
@@ -749,6 +760,7 @@ async fn ensure_voice_connected(
     }
 }
 
+#[derive(Clone, Debug)]
 struct ResolvedStream {
     title: String,
     webpage_url: String,
@@ -756,6 +768,41 @@ struct ResolvedStream {
     http_headers: String,
     duration_secs: Option<u64>,
     source_label: String,
+}
+
+/// Fast pure-Rust YouTube search (~200ms vs 3-4s in yt-dlp) to grab the top video URL.
+async fn fast_yt_search_url(http: &reqwest::Client, query: &str) -> Option<String> {
+    let encoded: String = query
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+            b' ' => "+".to_string(),
+            _ => format!("%{:02X}", b),
+        })
+        .collect();
+    let url = format!("https://www.youtube.com/results?search_query={encoded}");
+    let html = http
+        .get(&url)
+        .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36")
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .send()
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+    extract_first_yt_video_id(&html).map(|id| format!("https://www.youtube.com/watch?v={id}"))
+}
+
+fn extract_first_yt_video_id(html: &str) -> Option<String> {
+    let needle = r#""videoRenderer":{"videoId":""#;
+    let start = html.find(needle)? + needle.len();
+    let id = &html[start..start.checked_add(11)?];
+    if id.len() == 11 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        Some(id.to_string())
+    } else {
+        None
+    }
 }
 
 async fn resolve_playable(
@@ -790,6 +837,43 @@ async fn resolve_playable(
             Err(yt_err)
         }
     }
+}
+
+async fn resolve_playable_fast(
+    http: &reqwest::Client,
+    music: &MusicState,
+    query: &str,
+    is_url: bool,
+    cookies: Option<&Path>,
+) -> Result<ResolvedStream, String> {
+    let cache_key = query.trim().to_lowercase();
+    if let Some(entry) = music.stream_cache.get(&cache_key) {
+        if entry.cached_at.elapsed() < Duration::from_secs(1800) {
+            return Ok(entry.resolved.clone());
+        }
+    }
+
+    let resolved = if !is_url {
+        if let Some(yt_url) = fast_yt_search_url(http, query).await {
+            match probe_yt_dlp(&yt_url, cookies).await {
+                Ok(r) => r,
+                Err(_) => resolve_playable(query, false, cookies).await?,
+            }
+        } else {
+            resolve_playable(query, false, cookies).await?
+        }
+    } else {
+        resolve_playable(query, true, cookies).await?
+    };
+
+    music.stream_cache.insert(
+        cache_key,
+        CachedStream {
+            resolved: resolved.clone(),
+            cached_at: Instant::now(),
+        },
+    );
+    Ok(resolved)
 }
 
 async fn probe_yt_dlp(target: &str, cookies: Option<&Path>) -> Result<ResolvedStream, String> {
@@ -1124,7 +1208,8 @@ impl Compose for PipedYtDlp {
                 .spawn()
                 .map_err(|e| AudioStreamError::Fail(Box::new(e)))?;
 
-            ChildContainer::from(vec![ffmpeg, ytdlp])
+            // ChildContainer reads from the LAST child's stdout (ffmpeg) and kills all on Drop
+            ChildContainer::from(vec![ytdlp, ffmpeg])
         };
 
         let raw = RawAdapter::new(ReadOnlySource::new(children), 48_000, 2);
@@ -1335,7 +1420,15 @@ async fn play(
         }
     }
 
-    let resolved = match resolve_playable(q, is_url, cookies.as_deref()).await {
+    let resolved = match resolve_playable_fast(
+        &ctx.data().http,
+        &ctx.data().music,
+        q,
+        is_url,
+        cookies.as_deref(),
+    )
+    .await
+    {
         Ok(r) => r,
         Err(err) => {
             ctx.say(format!("❌ Could not play `{q}`: {err}")).await?;
@@ -1911,6 +2004,13 @@ mod tests {
         let pl = parse_spotify_next_data(pl_html).unwrap();
         assert_eq!(pl.len(), 2);
         assert_eq!(pl[1].0, "Artist 2 - Song B");
+    }
+
+    #[test]
+    fn fast_yt_video_id_extraction() {
+        let html = r#"stuff "videoRenderer":{"videoId":"BbWBRnDK_AE","thumbnail":...}"#;
+        assert_eq!(extract_first_yt_video_id(html).as_deref(), Some("BbWBRnDK_AE"));
+        assert_eq!(extract_first_yt_video_id("no video here"), None);
     }
 
     #[test]
