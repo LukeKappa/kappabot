@@ -107,6 +107,7 @@ async fn main() -> Result<()> {
                         info!(guild = g.id.get(), "Registered slash commands in guild (instant)");
                     }
                 }
+                let music = Arc::new(modules::music::MusicState::default());
                 Ok(Data {
                     db,
                     http: reqwest::Client::new(),
@@ -115,7 +116,7 @@ async fn main() -> Result<()> {
                     started_at: Instant::now(),
                     module_names,
                     modules: loaded_modules,
-                    music: Arc::new(modules::music::MusicState::default()),
+                    music,
                 })
             })
         })

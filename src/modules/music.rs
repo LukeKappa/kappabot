@@ -15,7 +15,8 @@ use std::pin::Pin;
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tracing::{error, info, warn};
 
 pub struct Module;
@@ -83,11 +84,172 @@ struct CachedStream {
     cached_at: Instant,
 }
 
+const YT_WORKER_SCRIPT: &str = r#"
+import json, os, sys
+sys.path.insert(0, "/usr/local/bin/yt-dlp")
+import yt_dlp
+
+cookies = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else None
+
+def make_ydl(clients):
+    opts = {
+        "format": "bestaudio[acodec=opus]/bestaudio/best",
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "cachedir": "/tmp/ytcache",
+        "extractor_args": {"youtube": {"player_client": clients, "skip": ["hls", "dash", "translated_subs"]}},
+    }
+    if cookies and os.path.isfile(cookies):
+        opts["cookiefile"] = cookies
+    return yt_dlp.YoutubeDL(opts)
+
+ydl_primary = make_ydl(["tv_downgraded"])
+ydl_fallback = make_ydl(["web"])
+print(json.dumps({"ready": True}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        req = json.loads(line)
+        target = req["target"]
+        try:
+            info = ydl_primary.extract_info(target, download=False)
+        except Exception:
+            info = ydl_fallback.extract_info(target, download=False)
+        if info and "entries" in info and info["entries"]:
+            info = info["entries"][0]
+        out = {
+            "ok": True,
+            "title": info.get("title") or target,
+            "webpage_url": info.get("webpage_url") or info.get("original_url") or target,
+            "url": info.get("url"),
+            "http_headers": info.get("http_headers") or {},
+            "duration": info.get("duration"),
+            "extractor_key": info.get("extractor_key") or "yt-dlp",
+        }
+    except Exception as e:
+        out = {"ok": False, "error": str(e)}
+    print(json.dumps(out), flush=True)
+"#;
+
+struct YtWorker {
+    _child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    last_used: Instant,
+}
+
+impl YtWorker {
+    async fn spawn(cookies: Option<&Path>) -> Result<Self, String> {
+        let mut cmd = Command::new("python3");
+        cmd.args(["-u", "-c", YT_WORKER_SCRIPT]);
+        if let Some(c) = cookies {
+            cmd.arg(c.to_string_lossy().to_string());
+        }
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn yt worker: {e}"))?;
+        let stdin = child.stdin.take().ok_or("yt worker stdin unavailable")?;
+        let stdout = BufReader::new(child.stdout.take().ok_or("yt worker stdout unavailable")?);
+        let mut worker = Self {
+            _child: child,
+            stdin,
+            stdout,
+            last_used: Instant::now(),
+        };
+        let mut ready_line = String::new();
+        tokio::time::timeout(Duration::from_secs(15), worker.stdout.read_line(&mut ready_line))
+            .await
+            .map_err(|_| "yt worker startup timed out".to_string())?
+            .map_err(|e| format!("yt worker startup read failed: {e}"))?;
+        if !ready_line.contains("\"ready\"") {
+            return Err(format!("yt worker failed ready handshake: {}", ready_line.trim()));
+        }
+        info!("Persistent yt_dlp worker ready");
+        Ok(worker)
+    }
+
+    async fn extract(&mut self, target: &str) -> Result<ResolvedStream, String> {
+        self.last_used = Instant::now();
+        let payload = serde_json::json!({ "target": target }).to_string() + "\n";
+        self.stdin
+            .write_all(payload.as_bytes())
+            .await
+            .map_err(|e| format!("yt worker write error: {e}"))?;
+        self.stdin
+            .flush()
+            .await
+            .map_err(|e| format!("yt worker flush error: {e}"))?;
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(25), self.stdout.read_line(&mut line))
+            .await
+            .map_err(|_| "yt worker timed out".to_string())?
+            .map_err(|e| format!("yt worker read error: {e}"))?;
+        if n == 0 {
+            return Err("yt worker exited unexpectedly".into());
+        }
+        parse_worker_json(&line, target)
+    }
+}
+
+fn parse_worker_json(line: &str, target: &str) -> Result<ResolvedStream, String> {
+    let json: serde_json::Value =
+        serde_json::from_str(line.trim()).map_err(|e| format!("invalid worker json: {e}"))?;
+    if !json.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let err = json
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("yt worker extraction failed");
+        if err.contains("Sign in to confirm") {
+            return Err("YouTube requires signed-in /data/cookies.txt".into());
+        }
+        return Err(err.to_string());
+    }
+    let direct_url = json.get("url").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let http_headers = json
+        .get("http_headers")
+        .and_then(|v| v.as_object())
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| v.as_str().map(|val| format!("{k}: {val}\r\n")))
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+    Ok(ResolvedStream {
+        title: json
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or(target)
+            .to_string(),
+        webpage_url: json
+            .get("webpage_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or(target)
+            .to_string(),
+        direct_url,
+        http_headers,
+        duration_secs: json.get("duration").and_then(|v| v.as_f64()).map(|d| d as u64),
+        source_label: json
+            .get("extractor_key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("yt-dlp")
+            .to_string(),
+    })
+}
+
 #[derive(Default)]
 pub struct MusicState {
     pub guilds: DashMap<u64, GuildMusicState>,
     pub searches: DashMap<String, Vec<SearchCandidate>>,
     stream_cache: DashMap<String, CachedStream>,
+    worker: tokio::sync::Mutex<Option<YtWorker>>,
 }
 
 impl MusicState {
@@ -96,6 +258,54 @@ impl MusicState {
             .get(&guild_id)
             .map(|r| r.clone())
             .unwrap_or_default()
+    }
+
+    async fn probe_with_worker(
+        self: &Arc<Self>,
+        target: &str,
+        cookies: Option<&Path>,
+    ) -> Result<ResolvedStream, String> {
+        let mut guard = self.worker.lock().await;
+        let spawned_new = if guard.is_none() {
+            if let Ok(w) = YtWorker::spawn(cookies).await {
+                *guard = Some(w);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if spawned_new {
+            let music_reaper = Arc::clone(self);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    let mut g = music_reaper.worker.lock().await;
+                    match g.as_ref() {
+                        Some(w) if w.last_used.elapsed() >= Duration::from_secs(300) => {
+                            *g = None;
+                            info!("Shut down idle yt_dlp worker to reclaim RAM");
+                            break;
+                        }
+                        None => break,
+                        _ => {}
+                    }
+                }
+            });
+        }
+        if let Some(worker) = guard.as_mut() {
+            match worker.extract(target).await {
+                Ok(res) => return Ok(res),
+                Err(e) if e.contains("worker") => {
+                    warn!(error = %e, "Resetting persistent yt_dlp worker");
+                    *guard = None;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        drop(guard);
+        probe_yt_dlp(target, cookies).await
     }
 }
 
@@ -524,13 +734,17 @@ impl EventHandler for TrackEndHandler {
         if state.autoplay {
             let cookies = cookies_file_path(&self.data_dir);
             let radio_q = format!("{} similar song", self.finished_meta.title);
-            if let Ok(resolved) = resolve_playable(&radio_q, false, cookies.as_deref()).await {
+            if let Ok(resolved) = resolve_playable_fast(
+                &self.http,
+                &self.music,
+                &radio_q,
+                false,
+                cookies.as_deref(),
+            )
+            .await
+            {
                 if resolved.title != self.finished_meta.title {
-                    let src = best_audio_source(
-                        self.http.clone(),
-                        resolved.webpage_url.clone(),
-                        cookies.as_deref(),
-                    );
+                    let src = direct_audio_source(&resolved, cookies.as_deref());
                     let meta = TrackMeta {
                         title: resolved.title.clone(),
                         source_url: resolved.webpage_url,
@@ -658,7 +872,7 @@ fn build_yt_dlp_args(cookies: Option<&Path>) -> Vec<String> {
         "--cache-dir".into(),
         "/tmp/ytcache".into(),
         "--extractor-args".into(),
-        "youtube:player_client=tv,web".into(),
+        "youtube:player_client=tv_downgraded;skip=hls,dash,translated_subs".into(),
     ];
     if let Some(c) = cookies {
         args.push("--cookies".into());
@@ -805,7 +1019,58 @@ fn extract_first_yt_video_id(html: &str) -> Option<String> {
     }
 }
 
+fn extract_yt_search_results(html: &str, limit: usize) -> Vec<SearchCandidate> {
+    let mut results = Vec::new();
+    let needle = r#""videoRenderer":{"videoId":""#;
+    let mut offset = 0;
+    while results.len() < limit {
+        let Some(pos) = html[offset..].find(needle) else {
+            break;
+        };
+        let id_start = offset + pos + needle.len();
+        let Some(id_end) = id_start.checked_add(11) else {
+            break;
+        };
+        if id_end > html.len() {
+            break;
+        }
+        let id = &html[id_start..id_end];
+        offset = id_end;
+        if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            continue;
+        }
+        let window_end = (id_end + 4096).min(html.len());
+        let window = &html[id_end..window_end];
+        let title_needle = r#""title":{"runs":[{"text":""#;
+        let title = if let Some(tp) = window.find(title_needle) {
+            let ts = tp + title_needle.len();
+            window[ts..]
+                .find('"')
+                .map(|te| window[ts..ts + te].replace("\\\"", "\"").replace("\\u0026", "&"))
+                .unwrap_or_else(|| id.to_string())
+        } else {
+            id.to_string()
+        };
+        let dur_needle = r#""lengthText":{"#;
+        let duration_secs = window.find(dur_needle).and_then(|dp| {
+            let sub = &window[dp..];
+            let st_needle = r#""simpleText":""#;
+            let sp = sub.find(st_needle)? + st_needle.len();
+            let se = sub[sp..].find('"')?;
+            parse_seek_time(&sub[sp..sp + se])
+        });
+        results.push(SearchCandidate {
+            title,
+            url: format!("https://www.youtube.com/watch?v={id}"),
+            duration_secs,
+            source_label: "YouTube".into(),
+        });
+    }
+    results
+}
+
 async fn resolve_playable(
+    music: &Arc<MusicState>,
     query: &str,
     is_url: bool,
     cookies: Option<&Path>,
@@ -816,13 +1081,13 @@ async fn resolve_playable(
         format!("ytsearch1:{query}")
     };
 
-    match probe_yt_dlp(&primary_target, cookies).await {
+    match music.probe_with_worker(&primary_target, cookies).await {
         Ok(res) => Ok(res),
         Err(yt_err) => {
             if !is_url {
                 warn!(error = %yt_err, query = %query, "YouTube search failed; falling back to SoundCloud");
                 let sc_target = format!("scsearch1:{query}");
-                match probe_yt_dlp(&sc_target, cookies).await {
+                match music.probe_with_worker(&sc_target, cookies).await {
                     Ok(mut res) => {
                         res.source_label = "SoundCloud".into();
                         return Ok(res);
@@ -841,7 +1106,7 @@ async fn resolve_playable(
 
 async fn resolve_playable_fast(
     http: &reqwest::Client,
-    music: &MusicState,
+    music: &Arc<MusicState>,
     query: &str,
     is_url: bool,
     cookies: Option<&Path>,
@@ -855,15 +1120,15 @@ async fn resolve_playable_fast(
 
     let resolved = if !is_url {
         if let Some(yt_url) = fast_yt_search_url(http, query).await {
-            match probe_yt_dlp(&yt_url, cookies).await {
+            match music.probe_with_worker(&yt_url, cookies).await {
                 Ok(r) => r,
-                Err(_) => resolve_playable(query, false, cookies).await?,
+                Err(_) => resolve_playable(music, query, false, cookies).await?,
             }
         } else {
-            resolve_playable(query, false, cookies).await?
+            resolve_playable(music, query, false, cookies).await?
         }
     } else {
-        resolve_playable(query, true, cookies).await?
+        resolve_playable(music, query, true, cookies).await?
     };
 
     music.stream_cache.insert(
@@ -944,7 +1209,30 @@ async fn probe_yt_dlp(target: &str, cookies: Option<&Path>) -> Result<ResolvedSt
     })
 }
 
-async fn search_top5(query: &str, cookies: Option<&Path>) -> Vec<SearchCandidate> {
+async fn search_top5(http: &reqwest::Client, query: &str, cookies: Option<&Path>) -> Vec<SearchCandidate> {
+    let encoded: String = query
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+            b' ' => "+".to_string(),
+            _ => format!("%{:02X}", b),
+        })
+        .collect();
+    let url = format!("https://www.youtube.com/results?search_query={encoded}");
+    if let Ok(resp) = http
+        .get(&url)
+        .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36")
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .send()
+        .await
+    {
+        if let Ok(html) = resp.text().await {
+            let fast = extract_yt_search_results(&html, 5);
+            if !fast.is_empty() {
+                return fast;
+            }
+        }
+    }
     for (prefix, label) in [("ytsearch5:", "YouTube"), ("scsearch5:", "SoundCloud")] {
         let mut args = vec![
             "--flat-playlist".into(),
@@ -1136,7 +1424,17 @@ impl Compose for PipedYtDlp {
         &mut self,
     ) -> Result<AudioStream<Box<dyn songbird::input::core::io::MediaSource>>, AudioStreamError> {
         let children = if let Some(ref direct) = self.direct_url {
-            let mut ff_args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
+            let mut ff_args: Vec<String> = vec![
+                "-hide_banner".into(),
+                "-loglevel".into(),
+                "error".into(),
+                "-probesize".into(),
+                "32768".into(),
+                "-analyzeduration".into(),
+                "0".into(),
+                "-fflags".into(),
+                "nobuffer".into(),
+            ];
             if !self.http_headers.is_empty() {
                 ff_args.push("-headers".into());
                 ff_args.push(self.http_headers.clone());
@@ -1252,7 +1550,7 @@ fn direct_audio_source(resolved: &ResolvedStream, cookies: Option<&Path>) -> Inp
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn enqueue_track(
+async fn enqueue_track_parts(
     handler_lock: &Arc<tokio::sync::Mutex<songbird::Call>>,
     manager: &Arc<songbird::Songbird>,
     guild_id: serenity::GuildId,
@@ -1260,11 +1558,13 @@ async fn enqueue_track(
     meta: TrackMeta,
     discord_http: Arc<serenity::Http>,
     channel_id: serenity::ChannelId,
-    data: &Data,
+    http: reqwest::Client,
+    data_dir: PathBuf,
+    music: Arc<MusicState>,
 ) -> usize {
-    let state = data.music.get_guild(guild_id.get());
+    let state = music.get_guild(guild_id.get());
     {
-        let mut entry = data.music.guilds.entry(guild_id.get()).or_default();
+        let mut entry = music.guilds.entry(guild_id.get()).or_default();
         entry.last_played = Some(meta.clone());
     }
 
@@ -1291,13 +1591,39 @@ async fn enqueue_track(
             guild_id,
             channel_id,
             discord_http,
-            http: data.http.clone(),
-            data_dir: data.data_dir.clone(),
-            music: Arc::clone(&data.music),
+            http,
+            data_dir,
+            music,
             finished_meta: meta,
         },
     );
     handler.queue().len()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn enqueue_track(
+    handler_lock: &Arc<tokio::sync::Mutex<songbird::Call>>,
+    manager: &Arc<songbird::Songbird>,
+    guild_id: serenity::GuildId,
+    src: Input,
+    meta: TrackMeta,
+    discord_http: Arc<serenity::Http>,
+    channel_id: serenity::ChannelId,
+    data: &Data,
+) -> usize {
+    enqueue_track_parts(
+        handler_lock,
+        manager,
+        guild_id,
+        src,
+        meta,
+        discord_http,
+        channel_id,
+        data.http.clone(),
+        data.data_dir.clone(),
+        Arc::clone(&data.music),
+    )
+    .await
 }
 
 // --- Slash & Prefix Commands ---
@@ -1323,7 +1649,6 @@ async fn play(
     let manager = songbird::get(ctx.serenity_context())
         .await
         .ok_or("Songbird not initialized")?;
-    let handler_lock = ensure_voice_connected(&manager, guild_id, channel_id).await?;
     let cookies = cookies_file_path(&ctx.data().data_dir);
     let q = query.trim();
     let is_url = q.starts_with("http://") || q.starts_with("https://");
@@ -1332,52 +1657,113 @@ async fn play(
     let discord_http = Arc::clone(&ctx.serenity_context().http);
 
     if is_url && q.contains("open.spotify.com/") {
-        let tracks = resolve_spotify(&ctx.data().http, q).await?;
-        let mut queued = 0usize;
-        let mut first_title = String::new();
-        let mut first_source = String::new();
-
-        for (display, search_q) in tracks {
-            if let Ok(resolved) = resolve_playable(&search_q, false, cookies.as_deref()).await {
-                if queued == 0 {
-                    first_title = display.clone();
-                    first_source = resolved.source_label.clone();
-                }
-                let src = direct_audio_source(&resolved, cookies.as_deref());
-                let meta = TrackMeta {
-                    title: display,
-                    source_url: resolved.webpage_url,
-                    duration_secs: resolved.duration_secs,
-                    requested_by: requester.clone(),
-                    source_label: resolved.source_label,
-                };
-                enqueue_track(
-                    &handler_lock,
-                    &manager,
-                    guild_id,
-                    src,
-                    meta,
-                    Arc::clone(&discord_http),
-                    text_ch,
-                    ctx.data(),
-                )
-                .await;
-                queued += 1;
-            }
-        }
-        if queued == 0 {
+        let (voice_res, sp_res) = tokio::join!(
+            ensure_voice_connected(&manager, guild_id, channel_id),
+            resolve_spotify(&ctx.data().http, q)
+        );
+        let handler_lock = voice_res?;
+        let tracks = sp_res?;
+        let total = tracks.len();
+        let mut iter = tracks.into_iter();
+        let Some((first_display, first_search)) = iter.next() else {
+            ctx.say("❌ Couldn't find any tracks in that Spotify link.").await?;
+            return Ok(());
+        };
+        let Ok(first_resolved) = resolve_playable_fast(
+            &ctx.data().http,
+            &ctx.data().music,
+            &first_search,
+            false,
+            cookies.as_deref(),
+        )
+        .await
+        else {
             ctx.say("❌ Couldn't find a playable stream for that Spotify link.").await?;
-        } else if queued == 1 {
+            return Ok(());
+        };
+
+        let first_source = first_resolved.source_label.clone();
+        let src = direct_audio_source(&first_resolved, cookies.as_deref());
+        let meta = TrackMeta {
+            title: first_display.clone(),
+            source_url: first_resolved.webpage_url,
+            duration_secs: first_resolved.duration_secs,
+            requested_by: requester.clone(),
+            source_label: first_resolved.source_label,
+        };
+        enqueue_track(
+            &handler_lock,
+            &manager,
+            guild_id,
+            src,
+            meta,
+            Arc::clone(&discord_http),
+            text_ch,
+            ctx.data(),
+        )
+        .await;
+
+        let remaining: Vec<(String, String)> = iter.collect();
+        if !remaining.is_empty() {
+            let bg_handler = Arc::clone(&handler_lock);
+            let bg_manager = Arc::clone(&manager);
+            let bg_discord_http = Arc::clone(&discord_http);
+            let bg_http = ctx.data().http.clone();
+            let bg_data_dir = ctx.data().data_dir.clone();
+            let bg_music = Arc::clone(&ctx.data().music);
+            let bg_cookies = cookies.clone();
+            let bg_requester = requester.clone();
+            tokio::spawn(async move {
+                for (display, search_q) in remaining {
+                    if let Ok(resolved) = resolve_playable_fast(
+                        &bg_http,
+                        &bg_music,
+                        &search_q,
+                        false,
+                        bg_cookies.as_deref(),
+                    )
+                    .await
+                    {
+                        let src = direct_audio_source(&resolved, bg_cookies.as_deref());
+                        let meta = TrackMeta {
+                            title: display,
+                            source_url: resolved.webpage_url,
+                            duration_secs: resolved.duration_secs,
+                            requested_by: bg_requester.clone(),
+                            source_label: resolved.source_label,
+                        };
+                        enqueue_track_parts(
+                            &bg_handler,
+                            &bg_manager,
+                            guild_id,
+                            src,
+                            meta,
+                            Arc::clone(&bg_discord_http),
+                            text_ch,
+                            bg_http.clone(),
+                            bg_data_dir.clone(),
+                            Arc::clone(&bg_music),
+                        )
+                        .await;
+                    }
+                }
+            });
+        }
+
+        if total == 1 {
             ctx.send(
                 poise::CreateReply::default()
-                    .content(format!("▶️ Queued from Spotify ({first_source}): **{first_title}**"))
+                    .content(format!("▶️ Playing from Spotify ({first_source}): **{first_display}**"))
                     .components(vec![player_buttons(false)]),
             )
             .await?;
         } else {
             ctx.send(
                 poise::CreateReply::default()
-                    .content(format!("📃 Queued **{queued}** Spotify tracks (starting with **{first_title}**)"))
+                    .content(format!(
+                        "📃 Playing **{first_display}** now — queueing **{}** more Spotify tracks in the background!",
+                        total - 1
+                    ))
                     .components(vec![player_buttons(false)]),
             )
             .await?;
@@ -1386,10 +1772,46 @@ async fn play(
     }
 
     if is_url && (q.contains("youtube.com/playlist") || q.contains("&list=")) {
-        if let Some(entries) = expand_yt_playlist(q, cookies.as_deref()).await {
+        let (voice_res, pl_res) = tokio::join!(
+            ensure_voice_connected(&manager, guild_id, channel_id),
+            expand_yt_playlist(q, cookies.as_deref())
+        );
+        let handler_lock = voice_res?;
+        if let Some(entries) = pl_res {
             let count = entries.len();
-            let first_title = entries[0].0.clone();
-            for (title, url) in entries {
+            let mut iter = entries.into_iter();
+            let (first_title, first_url) = iter.next().unwrap();
+            let first_src = match resolve_playable_fast(
+                &ctx.data().http,
+                &ctx.data().music,
+                &first_url,
+                true,
+                cookies.as_deref(),
+            )
+            .await
+            {
+                Ok(r) => direct_audio_source(&r, cookies.as_deref()),
+                Err(_) => best_audio_source(ctx.data().http.clone(), first_url.clone(), cookies.as_deref()),
+            };
+            enqueue_track(
+                &handler_lock,
+                &manager,
+                guild_id,
+                first_src,
+                TrackMeta {
+                    title: first_title.clone(),
+                    source_url: first_url,
+                    duration_secs: None,
+                    requested_by: requester.clone(),
+                    source_label: "YouTube".into(),
+                },
+                Arc::clone(&discord_http),
+                text_ch,
+                ctx.data(),
+            )
+            .await;
+
+            for (title, url) in iter {
                 let src = best_audio_source(ctx.data().http.clone(), url.clone(), cookies.as_deref());
                 let meta = TrackMeta {
                     title,
@@ -1420,15 +1842,18 @@ async fn play(
         }
     }
 
-    let resolved = match resolve_playable_fast(
-        &ctx.data().http,
-        &ctx.data().music,
-        q,
-        is_url,
-        cookies.as_deref(),
-    )
-    .await
-    {
+    let (voice_res, resolved_res) = tokio::join!(
+        ensure_voice_connected(&manager, guild_id, channel_id),
+        resolve_playable_fast(
+            &ctx.data().http,
+            &ctx.data().music,
+            q,
+            is_url,
+            cookies.as_deref(),
+        )
+    );
+    let handler_lock = voice_res?;
+    let resolved = match resolved_res {
         Ok(r) => r,
         Err(err) => {
             ctx.say(format!("❌ Could not play `{q}`: {err}")).await?;
@@ -1481,7 +1906,7 @@ async fn search(
 ) -> Result<(), Error> {
     ctx.defer().await?;
     let cookies = cookies_file_path(&ctx.data().data_dir);
-    let results = search_top5(query.trim(), cookies.as_deref()).await;
+    let results = search_top5(&ctx.data().http, query.trim(), cookies.as_deref()).await;
     if results.is_empty() {
         ctx.say(format!("No results found for `{query}`.")).await?;
         return Ok(());
@@ -2011,6 +2436,29 @@ mod tests {
         let html = r#"stuff "videoRenderer":{"videoId":"BbWBRnDK_AE","thumbnail":...}"#;
         assert_eq!(extract_first_yt_video_id(html).as_deref(), Some("BbWBRnDK_AE"));
         assert_eq!(extract_first_yt_video_id("no video here"), None);
+    }
+
+    #[test]
+    fn fast_yt_search_top5_extraction() {
+        let html = r#"{"videoRenderer":{"videoId":"BbWBRnDK_AE","title":{"runs":[{"text":"Radiohead - Nude"}]},"lengthText":{"simpleText":"4:17"}}},{"videoRenderer":{"videoId":"dQw4w9WgXcQ","title":{"runs":[{"text":"Rick Astley"}]},"lengthText":{"simpleText":"3:33"}}}"#;
+        let res = extract_yt_search_results(html, 5);
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].title, "Radiohead - Nude");
+        assert_eq!(res[0].duration_secs, Some(257));
+        assert_eq!(res[1].url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+    }
+
+    #[test]
+    fn worker_json_parsing() {
+        let ok = r#"{"ok":true,"title":"Nude","webpage_url":"https://youtu.be/BbWBRnDK_AE","url":"https://rr1.googlevideo.com/x","http_headers":{"User-Agent":"ua"},"duration":257.0,"extractor_key":"Youtube"}"#;
+        let parsed = parse_worker_json(ok, "q").unwrap();
+        assert_eq!(parsed.title, "Nude");
+        assert_eq!(parsed.direct_url.as_deref(), Some("https://rr1.googlevideo.com/x"));
+        assert_eq!(parsed.duration_secs, Some(257));
+        assert!(parsed.http_headers.contains("User-Agent: ua\r\n"));
+
+        let err = r#"{"ok":false,"error":"Sign in to confirm you're not a bot"}"#;
+        assert!(parse_worker_json(err, "q").unwrap_err().contains("cookies.txt"));
     }
 
     #[test]
