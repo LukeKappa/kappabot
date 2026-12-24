@@ -6,11 +6,13 @@ use rand::seq::SliceRandom;
 use serde::Deserialize;
 use songbird::driver::Bitrate;
 use songbird::events::{CoreEvent, Event, EventContext, EventHandler, TrackEvent};
-use songbird::input::YoutubeDl;
+use songbird::input::core::io::ReadOnlySource;
+use songbird::input::{AudioStream, AudioStreamError, ChildContainer, Compose, Input, RawAdapter};
 use songbird::tracks::{PlayMode, Track};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::process::{Command as StdCommand, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
@@ -445,7 +447,7 @@ impl EventHandler for TrackEndHandler {
             let mut handler = handler_lock.lock().await;
             let handle = handler
                 .enqueue(Track::new_with_data(
-                    src.into(),
+                    src,
                     Arc::new(self.finished_meta.clone()),
                 ))
                 .await;
@@ -491,7 +493,7 @@ impl EventHandler for TrackEndHandler {
                     };
                     let mut handler = handler_lock.lock().await;
                     let handle = handler
-                        .enqueue(Track::new_with_data(src.into(), Arc::new(meta.clone())))
+                        .enqueue(Track::new_with_data(src, Arc::new(meta.clone())))
                         .await;
                     let _ = handle.set_volume(state.volume);
                     let _ = handle.add_event(
@@ -614,22 +616,30 @@ fn build_yt_dlp_args(cookies: Option<&Path>) -> Vec<String> {
     args
 }
 
+fn ion_emoji(name: &str, id: u64) -> serenity::ReactionType {
+    serenity::ReactionType::Custom {
+        animated: false,
+        id: serenity::EmojiId::new(id),
+        name: Some(name.to_string()),
+    }
+}
+
 fn player_buttons() -> serenity::CreateActionRow {
     serenity::CreateActionRow::Buttons(vec![
         serenity::CreateButton::new("mb:toggle")
-            .label("⏯️")
+            .emoji(ion_emoji("ion_pause", 1585796586594639984))
             .style(serenity::ButtonStyle::Secondary),
         serenity::CreateButton::new("mb:skip")
-            .label("⏭️")
+            .emoji(ion_emoji("ion_skip", 1585796589157613701))
             .style(serenity::ButtonStyle::Secondary),
         serenity::CreateButton::new("mb:loop")
-            .label("🔁")
+            .emoji(ion_emoji("ion_repeat", 1585796592890544221))
             .style(serenity::ButtonStyle::Secondary),
         serenity::CreateButton::new("mb:shuffle")
-            .label("🔀")
+            .emoji(ion_emoji("ion_shuffle", 1585796595557994496))
             .style(serenity::ButtonStyle::Secondary),
         serenity::CreateButton::new("mb:stop")
-            .label("⏹️")
+            .emoji(ion_emoji("ion_stop", 1585796598460448929))
             .style(serenity::ButtonStyle::Danger),
     ])
 }
@@ -868,7 +878,7 @@ async fn resolve_spotify(http: &reqwest::Client, url: &str) -> Result<Vec<(Strin
             }
         }
     }
-    Err("Could not resolve Spotify link (make sure it is public).".into())
+    Err("Could not resolve Spotify link — note that personalized 'Made For You' playlists (like Your Top Songs / Discover Weekly) are private to your account. Copy the songs into a normal public playlist and try again!".into())
 }
 
 fn extract_spotify_id(url: &str, kind: &str) -> Option<String> {
@@ -960,12 +970,86 @@ async fn expand_yt_playlist(url: &str, cookies: Option<&Path>) -> Option<Vec<(St
     if results.is_empty() { None } else { Some(results) }
 }
 
+/// Lazy piped audio source: spawns `yt-dlp -o - <url> | ffmpeg -f f32le -ar 48000 -ac 2 pipe:1`
+/// only when Songbird starts playing the track. Avoids YouTube 403s from bare HTTP clients
+/// and supports every format at native 48 kHz stereo -> Bitrate::Max Opus.
+struct PipedYtDlp {
+    url: String,
+    cookies: Option<PathBuf>,
+}
+
+#[serenity::async_trait]
+impl Compose for PipedYtDlp {
+    fn create(
+        &mut self,
+    ) -> Result<AudioStream<Box<dyn songbird::input::core::io::MediaSource>>, AudioStreamError> {
+        let mut yt_args = build_yt_dlp_args(self.cookies.as_deref());
+        yt_args.extend(["-o".into(), "-".into(), self.url.clone()]);
+
+        let mut ytdlp = StdCommand::new("yt-dlp")
+            .args(&yt_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| AudioStreamError::Fail(Box::new(e)))?;
+
+        let ytdlp_stdout = ytdlp
+            .stdout
+            .take()
+            .ok_or_else(|| AudioStreamError::Fail("yt-dlp stdout unavailable".into()))?;
+
+        let ffmpeg = StdCommand::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                "pipe:0",
+                "-f",
+                "f32le",
+                "-acodec",
+                "pcm_f32le",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "pipe:1",
+            ])
+            .stdin(Stdio::from(ytdlp_stdout))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| AudioStreamError::Fail(Box::new(e)))?;
+
+        // ChildContainer reads from the FIRST child's stdout (ffmpeg) and kills all children on Drop
+        let children = ChildContainer::from(vec![ffmpeg, ytdlp]);
+        let raw = RawAdapter::new(ReadOnlySource::new(children), 48_000, 2);
+        Ok(AudioStream {
+            input: Box::new(raw),
+        })
+    }
+
+    async fn create_async(
+        &mut self,
+    ) -> Result<AudioStream<Box<dyn songbird::input::core::io::MediaSource>>, AudioStreamError> {
+        self.create()
+    }
+
+    fn should_create_async(&self) -> bool {
+        false
+    }
+}
+
 fn best_audio_source(
-    http: reqwest::Client,
+    _http: reqwest::Client,
     url: String,
     cookies: Option<&Path>,
-) -> YoutubeDl<'static> {
-    YoutubeDl::new(http, url).user_args(build_yt_dlp_args(cookies))
+) -> Input {
+    Input::Lazy(Box::new(PipedYtDlp {
+        url,
+        cookies: cookies.map(|p| p.to_path_buf()),
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -973,7 +1057,7 @@ async fn enqueue_track(
     handler_lock: &Arc<tokio::sync::Mutex<songbird::Call>>,
     manager: &Arc<songbird::Songbird>,
     guild_id: serenity::GuildId,
-    src: YoutubeDl<'static>,
+    src: Input,
     meta: TrackMeta,
     discord_http: Arc<serenity::Http>,
     channel_id: serenity::ChannelId,
@@ -987,7 +1071,7 @@ async fn enqueue_track(
 
     let mut handler = handler_lock.lock().await;
     let handle = handler
-        .enqueue(Track::new_with_data(src.into(), Arc::new(meta.clone())))
+        .enqueue(Track::new_with_data(src, Arc::new(meta.clone())))
         .await;
     let _ = handle.set_volume(state.volume);
     if state.loop_mode == LoopMode::Track {
