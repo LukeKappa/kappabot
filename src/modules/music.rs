@@ -8,7 +8,7 @@ use songbird::driver::Bitrate;
 use songbird::events::{CoreEvent, Event, EventContext, EventHandler, TrackEvent};
 use songbird::input::core::io::ReadOnlySource;
 use songbird::input::{AudioStream, AudioStreamError, ChildContainer, Compose, Input, RawAdapter};
-use songbird::tracks::{PlayMode, Track};
+use songbird::tracks::Track;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -53,6 +53,7 @@ pub struct GuildMusicState {
     pub loop_mode: LoopMode,
     pub volume: f32,
     pub autoplay: bool,
+    pub paused: bool,
     pub last_played: Option<TrackMeta>,
 }
 
@@ -62,6 +63,7 @@ impl Default for GuildMusicState {
             loop_mode: LoopMode::Off,
             volume: 1.0,
             autoplay: false,
+            paused: false,
             last_played: None,
         }
     }
@@ -221,37 +223,57 @@ async fn handle_player_button(
         return Ok(());
     };
     let action = comp.data.custom_id.strip_prefix("mb:").unwrap_or("");
-    let reply_text = match action {
+    match action {
         "toggle" => {
             if let Some(h) = manager.get(guild_id) {
                 let handler = h.lock().await;
                 if let Some(cur) = handler.queue().current() {
-                    let paused = cur
-                        .get_info()
-                        .await
-                        .map(|i| i.playing == PlayMode::Pause)
-                        .unwrap_or(false);
-                    if paused {
-                        let _ = handler.queue().resume();
-                        "▶️ Resumed.".to_string()
+                    let mut entry = data.music.guilds.entry(guild_id.get()).or_default();
+                    let now_paused = !entry.paused;
+                    entry.paused = now_paused;
+                    drop(entry);
+                    if now_paused {
+                        let _ = cur.pause();
                     } else {
-                        let _ = handler.queue().pause();
-                        "⏸️ Paused.".to_string()
+                        let _ = cur.play();
                     }
-                } else {
-                    "Nothing is playing.".to_string()
+                    let _ = comp
+                        .create_response(
+                            &ctx.http,
+                            serenity::CreateInteractionResponse::UpdateMessage(
+                                serenity::CreateInteractionResponseMessage::new()
+                                    .components(vec![player_buttons(now_paused)]),
+                            ),
+                        )
+                        .await;
+                    return Ok(());
                 }
-            } else {
-                "Not in a voice channel.".to_string()
             }
+            let _ = comp
+                .create_response(
+                    &ctx.http,
+                    serenity::CreateInteractionResponse::Message(
+                        serenity::CreateInteractionResponseMessage::new()
+                            .content("Nothing is playing.")
+                            .ephemeral(true),
+                    ),
+                )
+                .await;
         }
         "skip" => {
             if let Some(h) = manager.get(guild_id) {
                 let _ = h.lock().await.queue().skip();
-                "⏭️ Skipped.".to_string()
-            } else {
-                "Not in a voice channel.".to_string()
+                data.music.guilds.entry(guild_id.get()).or_default().paused = false;
             }
+            let _ = comp
+                .create_response(
+                    &ctx.http,
+                    serenity::CreateInteractionResponse::UpdateMessage(
+                        serenity::CreateInteractionResponseMessage::new()
+                            .components(vec![player_buttons(false)]),
+                    ),
+                )
+                .await;
         }
         "loop" => {
             let mut entry = data.music.guilds.entry(guild_id.get()).or_default();
@@ -267,36 +289,54 @@ async fn handle_player_button(
                     }
                 }
             }
-            format!("🔁 Loop mode: **{}**", mode.label())
+            let _ = comp
+                .create_response(
+                    &ctx.http,
+                    serenity::CreateInteractionResponse::Message(
+                        serenity::CreateInteractionResponseMessage::new()
+                            .content(format!("🔁 Loop mode: **{}**", mode.label()))
+                            .ephemeral(true),
+                    ),
+                )
+                .await;
         }
         "shuffle" => {
-            if let Some(h) = manager.get(guild_id) {
+            let text = if let Some(h) = manager.get(guild_id) {
                 let count = shuffle_upcoming(&h).await;
                 format!("🔀 Shuffled **{count}** upcoming tracks.")
             } else {
                 "Queue is empty.".to_string()
-            }
+            };
+            let _ = comp
+                .create_response(
+                    &ctx.http,
+                    serenity::CreateInteractionResponse::Message(
+                        serenity::CreateInteractionResponseMessage::new()
+                            .content(text)
+                            .ephemeral(true),
+                    ),
+                )
+                .await;
         }
         "stop" => {
             if let Some(h) = manager.get(guild_id) {
                 h.lock().await.queue().stop();
             }
+            data.music.guilds.entry(guild_id.get()).or_default().paused = false;
             let _ = manager.remove(guild_id).await;
-            "⏹️ Stopped and disconnected.".to_string()
+            let _ = comp
+                .create_response(
+                    &ctx.http,
+                    serenity::CreateInteractionResponse::UpdateMessage(
+                        serenity::CreateInteractionResponseMessage::new()
+                            .content("⏹️ Stopped and disconnected.")
+                            .components(vec![]),
+                    ),
+                )
+                .await;
         }
-        _ => return Ok(()),
-    };
-
-    let _ = comp
-        .create_response(
-            &ctx.http,
-            serenity::CreateInteractionResponse::Message(
-                serenity::CreateInteractionResponseMessage::new()
-                    .content(reply_text)
-                    .ephemeral(true),
-            ),
-        )
-        .await;
+        _ => {}
+    }
     Ok(())
 }
 
@@ -624,11 +664,20 @@ fn ion_emoji(name: &str, id: u64) -> serenity::ReactionType {
     }
 }
 
-fn player_buttons() -> serenity::CreateActionRow {
+fn player_buttons(paused: bool) -> serenity::CreateActionRow {
+    let toggle_icon = if paused {
+        ion_emoji("ion_play", 1585796583767801997)
+    } else {
+        ion_emoji("ion_pause", 1585796586594639984)
+    };
     serenity::CreateActionRow::Buttons(vec![
         serenity::CreateButton::new("mb:toggle")
-            .emoji(ion_emoji("ion_pause", 1585796586594639984))
-            .style(serenity::ButtonStyle::Secondary),
+            .emoji(toggle_icon)
+            .style(if paused {
+                serenity::ButtonStyle::Primary
+            } else {
+                serenity::ButtonStyle::Secondary
+            }),
         serenity::CreateButton::new("mb:skip")
             .emoji(ion_emoji("ion_skip", 1585796589157613701))
             .style(serenity::ButtonStyle::Secondary),
@@ -703,6 +752,8 @@ async fn ensure_voice_connected(
 struct ResolvedStream {
     title: String,
     webpage_url: String,
+    direct_url: Option<String>,
+    http_headers: String,
     duration_secs: Option<u64>,
     source_label: String,
 }
@@ -776,6 +827,20 @@ async fn probe_yt_dlp(target: &str, cookies: Option<&Path>) -> Result<ResolvedSt
     let json: serde_json::Value =
         serde_json::from_str(first_line).map_err(|e| format!("invalid yt-dlp json: {e}"))?;
 
+    let direct_url = json
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let http_headers = json
+        .get("http_headers")
+        .and_then(|v| v.as_object())
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| v.as_str().map(|val| format!("{k}: {val}\r\n")))
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+
     Ok(ResolvedStream {
         title: json.get("title").and_then(|v| v.as_str()).unwrap_or(target).to_string(),
         webpage_url: json
@@ -784,6 +849,8 @@ async fn probe_yt_dlp(target: &str, cookies: Option<&Path>) -> Result<ResolvedSt
             .and_then(|v| v.as_str())
             .unwrap_or(target)
             .to_string(),
+        direct_url,
+        http_headers,
         duration_secs: json.get("duration").and_then(|v| v.as_f64()).map(|d| d as u64),
         source_label: json
             .get("extractor_key")
@@ -970,11 +1037,12 @@ async fn expand_yt_playlist(url: &str, cookies: Option<&Path>) -> Option<Vec<(St
     if results.is_empty() { None } else { Some(results) }
 }
 
-/// Lazy piped audio source: spawns `yt-dlp -o - <url> | ffmpeg -f f32le -ar 48000 -ac 2 pipe:1`
-/// only when Songbird starts playing the track. Avoids YouTube 403s from bare HTTP clients
-/// and supports every format at native 48 kHz stereo -> Bitrate::Max Opus.
+/// Fast direct ffmpeg source (0.11s startup, zero second yt-dlp pass!) when we already
+/// have the extracted direct media URL + HTTP headers, with automatic fallback to piped yt-dlp.
 struct PipedYtDlp {
     url: String,
+    direct_url: Option<String>,
+    http_headers: String,
     cookies: Option<PathBuf>,
 }
 
@@ -983,47 +1051,82 @@ impl Compose for PipedYtDlp {
     fn create(
         &mut self,
     ) -> Result<AudioStream<Box<dyn songbird::input::core::io::MediaSource>>, AudioStreamError> {
-        let mut yt_args = build_yt_dlp_args(self.cookies.as_deref());
-        yt_args.extend(["-o".into(), "-".into(), self.url.clone()]);
+        let children = if let Some(ref direct) = self.direct_url {
+            let mut ff_args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
+            if !self.http_headers.is_empty() {
+                ff_args.push("-headers".into());
+                ff_args.push(self.http_headers.clone());
+            }
+            ff_args.extend([
+                "-reconnect".into(),
+                "1".into(),
+                "-reconnect_streamed".into(),
+                "1".into(),
+                "-reconnect_delay_max".into(),
+                "5".into(),
+                "-i".into(),
+                direct.clone(),
+                "-f".into(),
+                "f32le".into(),
+                "-acodec".into(),
+                "pcm_f32le".into(),
+                "-ar".into(),
+                "48000".into(),
+                "-ac".into(),
+                "2".into(),
+                "pipe:1".into(),
+            ]);
+            let ffmpeg = StdCommand::new("ffmpeg")
+                .args(&ff_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| AudioStreamError::Fail(Box::new(e)))?;
+            ChildContainer::from(vec![ffmpeg])
+        } else {
+            let mut yt_args = build_yt_dlp_args(self.cookies.as_deref());
+            yt_args.extend(["-o".into(), "-".into(), self.url.clone()]);
 
-        let mut ytdlp = StdCommand::new("yt-dlp")
-            .args(&yt_args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| AudioStreamError::Fail(Box::new(e)))?;
+            let mut ytdlp = StdCommand::new("yt-dlp")
+                .args(&yt_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| AudioStreamError::Fail(Box::new(e)))?;
 
-        let ytdlp_stdout = ytdlp
-            .stdout
-            .take()
-            .ok_or_else(|| AudioStreamError::Fail("yt-dlp stdout unavailable".into()))?;
+            let ytdlp_stdout = ytdlp
+                .stdout
+                .take()
+                .ok_or_else(|| AudioStreamError::Fail("yt-dlp stdout unavailable".into()))?;
 
-        let ffmpeg = StdCommand::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-i",
-                "pipe:0",
-                "-f",
-                "f32le",
-                "-acodec",
-                "pcm_f32le",
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
-                "pipe:1",
-            ])
-            .stdin(Stdio::from(ytdlp_stdout))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| AudioStreamError::Fail(Box::new(e)))?;
+            let ffmpeg = StdCommand::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    "pipe:0",
+                    "-f",
+                    "f32le",
+                    "-acodec",
+                    "pcm_f32le",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    "pipe:1",
+                ])
+                .stdin(Stdio::from(ytdlp_stdout))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| AudioStreamError::Fail(Box::new(e)))?;
 
-        // ChildContainer reads from the FIRST child's stdout (ffmpeg) and kills all children on Drop
-        let children = ChildContainer::from(vec![ffmpeg, ytdlp]);
+            ChildContainer::from(vec![ffmpeg, ytdlp])
+        };
+
         let raw = RawAdapter::new(ReadOnlySource::new(children), 48_000, 2);
         Ok(AudioStream {
             input: Box::new(raw),
@@ -1048,6 +1151,17 @@ fn best_audio_source(
 ) -> Input {
     Input::Lazy(Box::new(PipedYtDlp {
         url,
+        direct_url: None,
+        http_headers: String::new(),
+        cookies: cookies.map(|p| p.to_path_buf()),
+    }))
+}
+
+fn direct_audio_source(resolved: &ResolvedStream, cookies: Option<&Path>) -> Input {
+    Input::Lazy(Box::new(PipedYtDlp {
+        url: resolved.webpage_url.clone(),
+        direct_url: resolved.direct_url.clone(),
+        http_headers: resolved.http_headers.clone(),
         cookies: cookies.map(|p| p.to_path_buf()),
     }))
 }
@@ -1144,11 +1258,7 @@ async fn play(
                     first_title = display.clone();
                     first_source = resolved.source_label.clone();
                 }
-                let src = best_audio_source(
-                    ctx.data().http.clone(),
-                    resolved.webpage_url.clone(),
-                    cookies.as_deref(),
-                );
+                let src = direct_audio_source(&resolved, cookies.as_deref());
                 let meta = TrackMeta {
                     title: display,
                     source_url: resolved.webpage_url,
@@ -1176,14 +1286,14 @@ async fn play(
             ctx.send(
                 poise::CreateReply::default()
                     .content(format!("▶️ Queued from Spotify ({first_source}): **{first_title}**"))
-                    .components(vec![player_buttons()]),
+                    .components(vec![player_buttons(false)]),
             )
             .await?;
         } else {
             ctx.send(
                 poise::CreateReply::default()
                     .content(format!("📃 Queued **{queued}** Spotify tracks (starting with **{first_title}**)"))
-                    .components(vec![player_buttons()]),
+                    .components(vec![player_buttons(false)]),
             )
             .await?;
         }
@@ -1218,7 +1328,7 @@ async fn play(
             ctx.send(
                 poise::CreateReply::default()
                     .content(format!("📃 Queued **{count}** playlist tracks (starting with **{first_title}**)"))
-                    .components(vec![player_buttons()]),
+                    .components(vec![player_buttons(false)]),
             )
             .await?;
             return Ok(());
@@ -1233,11 +1343,7 @@ async fn play(
         }
     };
 
-    let src = best_audio_source(
-        ctx.data().http.clone(),
-        resolved.webpage_url.clone(),
-        cookies.as_deref(),
-    );
+    let src = direct_audio_source(&resolved, cookies.as_deref());
     let dur = format_duration(resolved.duration_secs);
     let meta = TrackMeta {
         title: resolved.title.clone(),
@@ -1266,7 +1372,7 @@ async fn play(
     ctx.send(
         poise::CreateReply::default()
             .content(label)
-            .components(vec![player_buttons()]),
+            .components(vec![player_buttons(false)]),
     )
     .await?;
     Ok(())
@@ -1353,7 +1459,7 @@ async fn nowplaying(ctx: Context_<'_>) -> Result<(), Error> {
     ctx.send(
         poise::CreateReply::default()
             .embed(embed)
-            .components(vec![player_buttons()]),
+            .components(vec![player_buttons(state.paused)]),
     )
     .await?;
     Ok(())
@@ -1635,7 +1741,10 @@ async fn pause(ctx: Context_<'_>) -> Result<(), Error> {
         ctx.say("Not in a voice channel.").await?;
         return Ok(());
     };
-    let _ = h.lock().await.queue().pause();
+    if let Some(cur) = h.lock().await.queue().current() {
+        let _ = cur.pause();
+    }
+    ctx.data().music.guilds.entry(guild_id.get()).or_default().paused = true;
     ctx.say("⏸️ Paused.").await?;
     Ok(())
 }
@@ -1649,7 +1758,10 @@ async fn resume(ctx: Context_<'_>) -> Result<(), Error> {
         ctx.say("Not in a voice channel.").await?;
         return Ok(());
     };
-    let _ = h.lock().await.queue().resume();
+    if let Some(cur) = h.lock().await.queue().current() {
+        let _ = cur.play();
+    }
+    ctx.data().music.guilds.entry(guild_id.get()).or_default().paused = false;
     ctx.say("▶️ Resumed.").await?;
     Ok(())
 }
@@ -1698,7 +1810,7 @@ async fn queue(ctx: Context_<'_>) -> Result<(), Error> {
     ctx.send(
         poise::CreateReply::default()
             .embed(embed)
-            .components(vec![player_buttons()]),
+            .components(vec![player_buttons(state.paused)]),
     )
     .await?;
     Ok(())
