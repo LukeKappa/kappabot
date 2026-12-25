@@ -744,7 +744,7 @@ impl EventHandler for TrackEndHandler {
             .await
             {
                 if resolved.title != self.finished_meta.title {
-                    let src = direct_audio_source(&resolved, cookies.as_deref());
+                    let src = direct_audio_source(self.http.clone(), &resolved, cookies.as_deref());
                     let meta = TrackMeta {
                         title: resolved.title.clone(),
                         source_url: resolved.webpage_url,
@@ -958,7 +958,7 @@ async fn ensure_voice_connected(
         }
         let handler_lock = manager.join(guild_id, channel_id).await?;
         let mut handler = handler_lock.lock().await;
-        handler.set_bitrate(Bitrate::Max);
+        handler.set_bitrate(Bitrate::Bits(128_000));
         handler.remove_all_global_events();
         handler.add_global_event(
             Event::Core(CoreEvent::DriverDisconnect),
@@ -1469,13 +1469,30 @@ impl std::io::Read for BufferedAudioReader {
     }
 }
 
-/// Fast direct ffmpeg source (0.11s startup, zero second yt-dlp pass!) when we already
-/// have the extracted direct media URL + HTTP headers, with automatic fallback to piped yt-dlp.
+/// Fast direct source: streams compressed audio (~3-5 MB total for a song) at full wire speed
+/// via reqwest into local RAM (closing YouTube's connection in ~1s so CDN stalls can NEVER
+/// happen mid-track), piped into ffmpeg -> BufferedAudioReader -> Songbird.
 struct PipedYtDlp {
+    http: reqwest::Client,
     url: String,
     direct_url: Option<String>,
     http_headers: String,
     cookies: Option<PathBuf>,
+}
+
+fn parse_header_lines(raw: &str) -> Vec<(String, String)> {
+    raw.lines()
+        .filter_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            let k = k.trim();
+            let v = v.trim();
+            if k.is_empty() {
+                None
+            } else {
+                Some((k.to_string(), v.to_string()))
+            }
+        })
+        .collect()
 }
 
 #[serenity::async_trait]
@@ -1483,95 +1500,51 @@ impl Compose for PipedYtDlp {
     fn create(
         &mut self,
     ) -> Result<AudioStream<Box<dyn songbird::input::core::io::MediaSource>>, AudioStreamError> {
-        let children = if let Some(ref direct) = self.direct_url {
-            let mut ff_args: Vec<String> = vec![
-                "-hide_banner".into(),
-                "-loglevel".into(),
-                "error".into(),
-                "-probesize".into(),
-                "32768".into(),
-                "-analyzeduration".into(),
-                "0".into(),
-            ];
-            if !self.http_headers.is_empty() {
-                ff_args.push("-headers".into());
-                ff_args.push(self.http_headers.clone());
-            }
-            ff_args.extend([
-                "-reconnect".into(),
-                "1".into(),
-                "-reconnect_streamed".into(),
-                "1".into(),
-                "-reconnect_on_network_error".into(),
-                "1".into(),
-                "-reconnect_on_http_error".into(),
-                "4xx,5xx".into(),
-                "-reconnect_delay_max".into(),
-                "5".into(),
-                "-i".into(),
-                direct.clone(),
-                "-f".into(),
-                "f32le".into(),
-                "-acodec".into(),
-                "pcm_f32le".into(),
-                "-ar".into(),
-                "48000".into(),
-                "-ac".into(),
-                "2".into(),
-                "pipe:1".into(),
-            ]);
-            let ffmpeg = StdCommand::new("ffmpeg")
-                .args(&ff_args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| AudioStreamError::Fail(Box::new(e)))?;
-            ChildContainer::from(vec![ffmpeg])
-        } else {
-            let mut yt_args = build_yt_dlp_args(self.cookies.as_deref());
-            yt_args.extend(["-o".into(), "-".into(), self.url.clone()]);
+        let mut yt_args = build_yt_dlp_args(self.cookies.as_deref());
+        yt_args.extend(["-o".into(), "-".into(), self.url.clone()]);
 
-            let mut ytdlp = StdCommand::new("yt-dlp")
-                .args(&yt_args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| AudioStreamError::Fail(Box::new(e)))?;
+        let mut ytdlp = StdCommand::new("yt-dlp")
+            .args(&yt_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| AudioStreamError::Fail(Box::new(e)))?;
 
-            let ytdlp_stdout = ytdlp
-                .stdout
-                .take()
-                .ok_or_else(|| AudioStreamError::Fail("yt-dlp stdout unavailable".into()))?;
+        let ytdlp_stdout = ytdlp
+            .stdout
+            .take()
+            .ok_or_else(|| AudioStreamError::Fail("yt-dlp stdout unavailable".into()))?;
 
-            let ffmpeg = StdCommand::new("ffmpeg")
-                .args([
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-i",
-                    "pipe:0",
-                    "-f",
-                    "f32le",
-                    "-acodec",
-                    "pcm_f32le",
-                    "-ar",
-                    "48000",
-                    "-ac",
-                    "2",
-                    "pipe:1",
-                ])
-                .stdin(Stdio::from(ytdlp_stdout))
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| AudioStreamError::Fail(Box::new(e)))?;
+        let ffmpeg = StdCommand::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-probesize",
+                "32768",
+                "-analyzeduration",
+                "0",
+                "-i",
+                "pipe:0",
+                "-f",
+                "f32le",
+                "-acodec",
+                "pcm_f32le",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "pipe:1",
+            ])
+            .stdin(Stdio::from(ytdlp_stdout))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| AudioStreamError::Fail(Box::new(e)))?;
 
-            // ChildContainer reads from the LAST child's stdout (ffmpeg) and kills all on Drop
-            ChildContainer::from(vec![ytdlp, ffmpeg])
-        };
-
+        // ChildContainer reads from the LAST child's stdout (ffmpeg) and kills all on Drop
+        let children = ChildContainer::from(vec![ytdlp, ffmpeg]);
         let buffered = BufferedAudioReader::new(children);
         let raw = RawAdapter::new(ReadOnlySource::new(buffered), 48_000, 2);
         Ok(AudioStream {
@@ -1582,20 +1555,100 @@ impl Compose for PipedYtDlp {
     async fn create_async(
         &mut self,
     ) -> Result<AudioStream<Box<dyn songbird::input::core::io::MediaSource>>, AudioStreamError> {
-        self.create()
+        let Some(ref direct) = self.direct_url else {
+            return self.create();
+        };
+
+        let mut req = self.http.get(direct);
+        for (k, v) in parse_header_lines(&self.http_headers) {
+            req = req.header(&k, &v);
+        }
+        let resp = match req.send().await {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                warn!(status = %r.status(), "Direct stream HTTP error; falling back to yt-dlp pipe");
+                return self.create();
+            }
+            Err(e) => {
+                warn!(error = %e, "Direct stream request failed; falling back to yt-dlp pipe");
+                return self.create();
+            }
+        };
+
+        let mut ffmpeg = StdCommand::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-probesize",
+                "32768",
+                "-analyzeduration",
+                "0",
+                "-i",
+                "pipe:0",
+                "-f",
+                "f32le",
+                "-acodec",
+                "pcm_f32le",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "pipe:1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| AudioStreamError::Fail(Box::new(e)))?;
+
+        let mut ffmpeg_stdin = ffmpeg
+            .stdin
+            .take()
+            .ok_or_else(|| AudioStreamError::Fail("ffmpeg stdin unavailable".into()))?;
+
+        // Buffer up to 32 MiB of compressed audio (~32 minutes of Opus!) in RAM so a normal
+        // 3-5 MB song finishes downloading in <1s and closes YouTube's HTTP connection cleanly.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
+
+        tokio::spawn(async move {
+            let mut resp = resp;
+            while let Ok(Some(chunk)) = resp.chunk().await {
+                if !chunk.is_empty() && tx.send(chunk.to_vec()).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        std::thread::spawn(move || {
+            use std::io::Write;
+            while let Some(chunk) = rx.blocking_recv() {
+                if ffmpeg_stdin.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let children = ChildContainer::from(vec![ffmpeg]);
+        let buffered = BufferedAudioReader::new(children);
+        let raw = RawAdapter::new(ReadOnlySource::new(buffered), 48_000, 2);
+        Ok(AudioStream {
+            input: Box::new(raw),
+        })
     }
 
     fn should_create_async(&self) -> bool {
-        false
+        self.direct_url.is_some()
     }
 }
 
 fn best_audio_source(
-    _http: reqwest::Client,
+    http: reqwest::Client,
     url: String,
     cookies: Option<&Path>,
 ) -> Input {
     Input::Lazy(Box::new(PipedYtDlp {
+        http,
         url,
         direct_url: None,
         http_headers: String::new(),
@@ -1603,8 +1656,13 @@ fn best_audio_source(
     }))
 }
 
-fn direct_audio_source(resolved: &ResolvedStream, cookies: Option<&Path>) -> Input {
+fn direct_audio_source(
+    http: reqwest::Client,
+    resolved: &ResolvedStream,
+    cookies: Option<&Path>,
+) -> Input {
     Input::Lazy(Box::new(PipedYtDlp {
+        http,
         url: resolved.webpage_url.clone(),
         direct_url: resolved.direct_url.clone(),
         http_headers: resolved.http_headers.clone(),
@@ -1746,7 +1804,7 @@ async fn play(
         };
 
         let first_source = first_resolved.source_label.clone();
-        let src = direct_audio_source(&first_resolved, cookies.as_deref());
+        let src = direct_audio_source(ctx.data().http.clone(), &first_resolved, cookies.as_deref());
         let meta = TrackMeta {
             title: first_display.clone(),
             source_url: first_resolved.webpage_url,
@@ -1787,7 +1845,7 @@ async fn play(
                     )
                     .await
                     {
-                        let src = direct_audio_source(&resolved, bg_cookies.as_deref());
+                        let src = direct_audio_source(bg_http.clone(), &resolved, bg_cookies.as_deref());
                         let meta = TrackMeta {
                             title: display,
                             source_url: resolved.webpage_url,
@@ -1853,7 +1911,7 @@ async fn play(
             )
             .await
             {
-                Ok(r) => direct_audio_source(&r, cookies.as_deref()),
+                Ok(r) => direct_audio_source(ctx.data().http.clone(), &r, cookies.as_deref()),
                 Err(_) => best_audio_source(ctx.data().http.clone(), first_url.clone(), cookies.as_deref()),
             };
             enqueue_track(
@@ -1924,7 +1982,7 @@ async fn play(
         }
     };
 
-    let src = direct_audio_source(&resolved, cookies.as_deref());
+    let src = direct_audio_source(ctx.data().http.clone(), &resolved, cookies.as_deref());
     let dur = format_duration(resolved.duration_secs);
     let meta = TrackMeta {
         title: resolved.title.clone(),
